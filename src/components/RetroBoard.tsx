@@ -102,7 +102,10 @@ export function RetroBoard({
   onBack,
   onSavedOutcome,
 }: RetroBoardProps) {
-  const { board, connected, error, dispatch, sendWriting } = useP2PRoom(roomId, displayName);
+  const { board, connected, statusText, error, dispatch, sendWriting, retry } = useP2PRoom(
+    roomId,
+    displayName
+  );
 
   const clientId = getClientId();
   const [copiedInvite, setCopiedInvite] = useState(false);
@@ -205,13 +208,22 @@ export function RetroBoard({
     return (
       <div className="max-w-lg mx-auto px-4 py-16 text-center space-y-4">
         <p className="text-rose-600 dark:text-rose-400 font-medium">{error}</p>
-        <button
-          type="button"
-          onClick={onBack}
-          className="rounded-lg bg-blue-600 text-white px-4 py-2 text-sm font-medium cursor-pointer"
-        >
-          Back to Syncro
-        </button>
+        <div className="flex items-center justify-center gap-2">
+          <button
+            type="button"
+            onClick={retry}
+            className="rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 text-sm font-medium cursor-pointer"
+          >
+            Retry connection
+          </button>
+          <button
+            type="button"
+            onClick={onBack}
+            className="rounded-lg border border-[var(--border)] px-4 py-2 text-sm font-medium cursor-pointer"
+          >
+            Back to Syncro
+          </button>
+        </div>
       </div>
     );
   }
@@ -219,7 +231,7 @@ export function RetroBoard({
   if (!board) {
     return (
       <div className="max-w-7xl mx-auto px-4 py-16 text-center text-sm text-[var(--text-muted)]">
-        Connecting to live board...
+        {statusText}
       </div>
     );
   }
