@@ -37,6 +37,7 @@ import {
 
 interface RetroBoardProps {
   roomId: string;
+  roomKey: string;
   displayName: string;
   onChangeName: (name: string) => void;
   onBack: () => void;
@@ -97,6 +98,7 @@ const COL_STYLES: Record<
 
 export function RetroBoard({
   roomId,
+  roomKey,
   displayName,
   onChangeName,
   onBack,
@@ -104,6 +106,7 @@ export function RetroBoard({
 }: RetroBoardProps) {
   const { board, connected, statusText, error, dispatch, sendWriting, retry } = useP2PRoom(
     roomId,
+    roomKey,
     displayName
   );
 
@@ -253,7 +256,7 @@ export function RetroBoard({
 
   const handleCopyInvite = () => {
     const base = `${window.location.origin}${window.location.pathname}`;
-    const url = `${base}#/r/${board.id}`;
+    const url = `${base}#/r/${board.id}/${roomKey}`;
     navigator.clipboard.writeText(url).catch(() => {});
     setCopiedInvite(true);
     window.setTimeout(() => setCopiedInvite(false), 2000);

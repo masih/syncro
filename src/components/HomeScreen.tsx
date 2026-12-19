@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { downloadMarkdownFile, saveHostedRoomData } from '../storage';
 import { createRoom } from '../roomEngine';
+import { generateRoomKey } from '../p2p';
 import { BUILTIN_TEMPLATES, type SavedRetroOutcome } from '../../shared/types';
 
 interface HomeScreenProps {
@@ -19,7 +20,7 @@ interface HomeScreenProps {
   dark: boolean;
   onToggleDark: () => void;
   savedOutcomes: SavedRetroOutcome[];
-  onOpenRoom: (roomId: string) => void;
+  onOpenRoom: (roomId: string, roomKey: string) => void;
   onViewOutcome: (outcome: SavedRetroOutcome) => void;
   onDeleteOutcome: (id: string) => void;
 }
@@ -76,7 +77,7 @@ export function HomeScreen({
       votesPerUser,
     });
     saveHostedRoomData(room.id, JSON.stringify(room));
-    onOpenRoom(room.id);
+    onOpenRoom(room.id, generateRoomKey());
   };
 
   const handleCopyMd = async (o: SavedRetroOutcome) => {
@@ -131,7 +132,7 @@ export function HomeScreen({
           <div>
             <h1 className="text-xl font-semibold tracking-tight">Start a live retrospective</h1>
             <p className="text-xs text-[var(--text-muted)] mt-1">
-              Pure-browser live board (peer-to-peer WebRTC, no backend). Keep this tab open while hosting, and save or copy the Markdown outcome when done.
+              Pure-browser live board (E2E-encrypted WebSocket relays, no backend). Keep this tab open while hosting, and save or copy the Markdown outcome when done.
             </p>
           </div>
 

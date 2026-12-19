@@ -14,13 +14,15 @@ import type { SavedRetroOutcome } from '../shared/types';
 
 type Route =
   | { view: 'home' }
-  | { view: 'room'; roomId: string }
+  | { view: 'room'; roomId: string; roomKey: string }
   | { view: 'saved'; outcomeId: string };
 
 function parseHashRoute(): Route {
   const hash = window.location.hash.replace(/^#/, '') || '/';
-  const roomMatch = hash.match(/^\/r\/([^/?#]+)/);
-  if (roomMatch) return { view: 'room', roomId: roomMatch[1] };
+  const roomMatch = hash.match(/^\/r\/([^/?#]+)(?:\/([^/?#]+))?/);
+  if (roomMatch) {
+    return { view: 'room', roomId: roomMatch[1], roomKey: roomMatch[2] || '' };
+  }
   const savedMatch = hash.match(/^\/saved\/([^/?#]+)/);
   if (savedMatch) return { view: 'saved', outcomeId: savedMatch[1] };
   return { view: 'home' };
@@ -132,7 +134,7 @@ export function App() {
               </div>
               <h1 className="text-xl font-semibold">Join retrospective</h1>
               <p className="text-xs text-[var(--text-muted)]">
-                Connects directly to the Facilitator's browser via WebRTC.
+                Syncs with the Facilitator over E2E-encrypted WebSockets (port 443).
               </p>
             </div>
 
@@ -173,6 +175,7 @@ export function App() {
     return (
       <RetroBoard
         roomId={route.roomId}
+        roomKey={route.roomKey}
         displayName={displayName}
         onChangeName={handleChangeName}
         onBack={() => navigate('/')}
@@ -188,7 +191,7 @@ export function App() {
       dark={dark}
       onToggleDark={() => setDark((d) => !d)}
       savedOutcomes={savedOutcomes}
-      onOpenRoom={(roomId) => navigate(`/r/${roomId}`)}
+      onOpenRoom={(roomId, roomKey) => navigate(`/r/${roomId}/${roomKey}`)}
       onViewOutcome={(o) => navigate(`/saved/${o.id}`)}
       onDeleteOutcome={handleDeleteOutcome}
     />

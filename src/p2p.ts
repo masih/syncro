@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import Peer, { type DataConnection } from 'peerjs';
+import { finalizeEvent, generateSecretKey, type Event as NostrEvent } from 'nostr-tools';
 import type { PresenceUser, RetroBoardState } from '../shared/types';
 import {
   applyRoomAction,
@@ -17,50 +17,89 @@ type ClientToHostMessage =
 
 type HostToClientMessage = { type: 'board_state'; board: RetroBoardState };
 
-type BroadcastEnvelope =
+type WireEnvelope =
   | { dir: 'c2h'; from: string; payload: ClientToHostMessage }
   | { dir: 'h2c'; to: string; payload: HostToClientMessage };
 
 interface PeerEntry {
-  transport: 'webrtc' | 'bc';
-  conn?: DataConnection;
   clientId: string;
   name: string;
   avatarColor: string;
   isWriting: boolean;
+  lastSeen: number;
 }
 
-const PEER_OPTIONS = {
-  host: '0.peerjs.com',
-  port: 443,
-  path: '/',
-  secure: true,
-  config: {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun.cloudflare.com:3478' },
-      {
-        urls: [
-          'turn:openrelay.metered.ca:80',
-          'turn:openrelay.metered.ca:443',
-          'turn:openrelay.metered.ca:443?transport=tcp',
-        ],
-        username: 'openrelayproject',
-        credential: 'openrelayproject',
-      },
-    ],
-  },
-};
+// Ephemeral Nostr event kind (NIP-16: forwarded in RAM, not stored on disk)
+const EPHEMERAL_KIND = 25123;
 
-export function useP2PRoom(roomId: string, displayName: string) {
+// Public WSS relays on standard TLS port 443 (passes through VPNs and firewalls)
+const RELAY_URLS = [
+  'wss://relay.damus.io',
+  'wss://nos.lol',
+  'wss://relay.primal.net',
+  'wss://offchain.pub',
+];
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToBytes(b64: string): Uint8Array {
+  const padded = b64.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64.length + 3) % 4);
+  const bin = atob(padded);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export function generateRoomKey(): string {
+  const raw = new Uint8Array(32);
+  crypto.getRandomValues(raw);
+  return bytesToBase64Url(raw);
+}
+
+async function importRoomKey(keyB64: string): Promise<CryptoKey> {
+  const raw = base64UrlToBytes(keyB64);
+  return crypto.subtle.importKey('raw', raw as unknown as BufferSource, { name: 'AES-GCM' }, false, [
+    'encrypt',
+    'decrypt',
+  ]);
+}
+
+async function encryptEnvelope(key: CryptoKey, env: WireEnvelope): Promise<string> {
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const plain = new TextEncoder().encode(JSON.stringify(env));
+  const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain);
+  const combined = new Uint8Array(iv.length + cipher.byteLength);
+  combined.set(iv, 0);
+  combined.set(new Uint8Array(cipher), iv.length);
+  return bytesToBase64Url(combined);
+}
+
+async function decryptEnvelope(key: CryptoKey, ciphertextB64: string): Promise<WireEnvelope | null> {
+  try {
+    const combined = base64UrlToBytes(ciphertextB64);
+    if (combined.length < 13) return null;
+    const iv = combined.slice(0, 12);
+    const data = combined.slice(12);
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
+    return JSON.parse(new TextDecoder().decode(plain)) as WireEnvelope;
+  } catch {
+    return null;
+  }
+}
+
+export function useP2PRoom(roomId: string, roomKey: string, displayName: string) {
   const clientId = getClientId();
   const safeName = displayName.trim() || 'Anonymous';
   const myColor = pickColor(clientId);
 
   const [board, setBoard] = useState<RetroBoardState | null>(null);
   const [connected, setConnected] = useState(false);
-  const [statusText, setStatusText] = useState('Connecting to live board...');
+  const [statusText, setStatusText] = useState('Connecting over encrypted WSS relays...');
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
 
@@ -70,12 +109,15 @@ export function useP2PRoom(roomId: string, displayName: string) {
   const peersRef = useRef<Map<string, PeerEntry>>(new Map());
   const hostWritingRef = useRef(false);
   const hostNameRef = useRef(safeName);
-  const clientConnRef = useRef<DataConnection | null>(null);
   const bcRef = useRef<BroadcastChannel | null>(null);
-  const bcConnectedRef = useRef(false);
+  const socketsRef = useRef<Set<WebSocket>>(new Set());
+  const cryptoKeyRef = useRef<CryptoKey | null>(null);
+  const secretKeyRef = useRef<Uint8Array>(generateSecretKey());
+  const seenEventIdsRef = useRef<Set<string>>(new Set());
   const gotBoardRef = useRef(false);
 
   const getPresenceList = useCallback((): PresenceUser[] => {
+    const now = Date.now();
     const list: PresenceUser[] = [
       {
         clientId,
@@ -85,7 +127,11 @@ export function useP2PRoom(roomId: string, displayName: string) {
         isWriting: hostWritingRef.current,
       },
     ];
-    for (const p of peersRef.current.values()) {
+    for (const [id, p] of peersRef.current.entries()) {
+      if (now - p.lastSeen > 90_000) {
+        peersRef.current.delete(id);
+        continue;
+      }
       list.push({
         clientId: p.clientId,
         name: p.name,
@@ -96,6 +142,48 @@ export function useP2PRoom(roomId: string, displayName: string) {
     }
     return list;
   }, [clientId, myColor]);
+
+  const publishEnvelope = useCallback(
+    async (env: WireEnvelope) => {
+      // Local same-browser fast path
+      try {
+        bcRef.current?.postMessage(env);
+      } catch {
+        // ignore
+      }
+
+      const key = cryptoKeyRef.current;
+      if (!key) return;
+      const openSockets = Array.from(socketsRef.current).filter(
+        (ws) => ws.readyState === WebSocket.OPEN
+      );
+      if (openSockets.length === 0) return;
+
+      const content = await encryptEnvelope(key, env);
+      const ev = finalizeEvent(
+        {
+          kind: EPHEMERAL_KIND,
+          created_at: Math.floor(Date.now() / 1000),
+          tags: [
+            ['t', roomId],
+            ['r', Math.random().toString(36).slice(2, 10)],
+          ],
+          content,
+        },
+        secretKeyRef.current
+      );
+      seenEventIdsRef.current.add(ev.id);
+      const frame = JSON.stringify(['EVENT', ev]);
+      for (const ws of openSockets) {
+        try {
+          ws.send(frame);
+        } catch {
+          // ignore per-relay send error
+        }
+      }
+    },
+    [roomId]
+  );
 
   const broadcastFromHost = useCallback(() => {
     const room = roomRef.current;
@@ -109,46 +197,30 @@ export function useP2PRoom(roomId: string, displayName: string) {
         type: 'board_state',
         board: buildBoardState(room, entry.clientId, 'participant', presence),
       };
-      if (entry.transport === 'bc' && bcRef.current) {
-        const env: BroadcastEnvelope = { dir: 'h2c', to: entry.clientId, payload: msg };
-        bcRef.current.postMessage(env);
-      } else if (entry.conn?.open) {
-        entry.conn.send(msg);
-      }
+      void publishEnvelope({ dir: 'h2c', to: entry.clientId, payload: msg });
     }
-  }, [roomId, clientId, getPresenceList]);
-
-  const sendToHost = useCallback(
-    (payload: ClientToHostMessage) => {
-      if (bcConnectedRef.current && bcRef.current) {
-        const env: BroadcastEnvelope = { dir: 'c2h', from: clientId, payload };
-        bcRef.current.postMessage(env);
-        return;
-      }
-      if (clientConnRef.current?.open) {
-        clientConnRef.current.send(payload);
-      }
-    },
-    [clientId]
-  );
-
-  // Keep display name updated live
-  useEffect(() => {
-    hostNameRef.current = safeName;
-    if (isHost && roomRef.current) {
-      broadcastFromHost();
-    } else if (!isHost) {
-      sendToHost({ type: 'hello', clientId, name: safeName });
-    }
-  }, [safeName, isHost, clientId, broadcastFromHost, sendToHost]);
+  }, [roomId, clientId, getPresenceList, publishEnvelope]);
 
   const handleIncomingClientMsg = useCallback(
-    (key: string, entry: PeerEntry, msg: ClientToHostMessage) => {
+    (fromId: string, msg: ClientToHostMessage) => {
       const activeRoom = roomRef.current;
       if (!activeRoom) return;
 
+      let entry = peersRef.current.get(fromId);
+      if (!entry) {
+        entry = {
+          clientId: fromId,
+          name: 'Anonymous',
+          avatarColor: pickColor(fromId),
+          isWriting: false,
+          lastSeen: Date.now(),
+        };
+        peersRef.current.set(fromId, entry);
+      }
+      entry.lastSeen = Date.now();
+
       if (msg.type === 'hello') {
-        entry.clientId = msg.clientId || key;
+        entry.clientId = msg.clientId || fromId;
         entry.name = (msg.name || '').trim() || 'Anonymous';
         entry.avatarColor = pickColor(entry.clientId);
         broadcastFromHost();
@@ -173,18 +245,57 @@ export function useP2PRoom(roomId: string, displayName: string) {
     [broadcastFromHost]
   );
 
-  // Main transport lifecycle (BroadcastChannel + PeerJS WebRTC)
+  // Keep display name updated live
   useEffect(() => {
+    hostNameRef.current = safeName;
+    if (isHost && roomRef.current) {
+      broadcastFromHost();
+    } else if (!isHost) {
+      void publishEnvelope({
+        dir: 'c2h',
+        from: clientId,
+        payload: { type: 'hello', clientId, name: safeName },
+      });
+    }
+  }, [safeName, isHost, clientId, broadcastFromHost, publishEnvelope]);
+
+  // Main multi-relay WSS + BroadcastChannel lifecycle
+  useEffect(() => {
+    if (!roomKey) {
+      setError('Invalid invite link: missing encryption key.');
+      return;
+    }
+
     let closed = false;
     gotBoardRef.current = false;
-    bcConnectedRef.current = false;
     setError(null);
+    setStatusText('Connecting to encrypted WSS relays (port 443)...');
 
     const bc =
       typeof BroadcastChannel !== 'undefined'
         ? new BroadcastChannel(`syncro-room:${roomId}`)
         : null;
     bcRef.current = bc;
+
+    const handleEnvelope = (env: WireEnvelope) => {
+      if (closed) return;
+      if (isHost && env.dir === 'c2h') {
+        handleIncomingClientMsg(env.from, env.payload);
+      } else if (!isHost && env.dir === 'h2c' && env.to === clientId) {
+        if (env.payload.type === 'board_state') {
+          gotBoardRef.current = true;
+          setConnected(true);
+          setError(null);
+          setBoard(env.payload.board);
+        }
+      }
+    };
+
+    if (bc) {
+      bc.onmessage = (ev: MessageEvent<WireEnvelope>) => {
+        if (ev.data && typeof ev.data === 'object') handleEnvelope(ev.data);
+      };
+    }
 
     if (isHost) {
       const raw = loadHostedRoomData(roomId);
@@ -195,250 +306,180 @@ export function useP2PRoom(roomId: string, displayName: string) {
       const room = JSON.parse(raw) as RetroRoom;
       roomRef.current = room;
       setBoard(buildBoardState(room, clientId, 'facilitator', getPresenceList()));
-      setStatusText('Opening room for participants...');
-
-      // Same-browser tab fast path via BroadcastChannel
-      if (bc) {
-        bc.onmessage = (ev: MessageEvent<BroadcastEnvelope>) => {
-          if (closed || ev.data?.dir !== 'c2h') return;
-          const fromKey = `bc:${ev.data.from}`;
-          let entry = peersRef.current.get(fromKey);
-          if (!entry) {
-            entry = {
-              transport: 'bc',
-              clientId: ev.data.from,
-              name: 'Participant',
-              avatarColor: pickColor(ev.data.from),
-              isWriting: false,
-            };
-            peersRef.current.set(fromKey, entry);
-          }
-          handleIncomingClientMsg(fromKey, entry, ev.data.payload);
-        };
-      }
-
-      const peer = new Peer(roomId, PEER_OPTIONS);
-
-      peer.on('open', () => {
-        if (!closed) {
-          setConnected(true);
-          setError(null);
-        }
-      });
-
-      peer.on('connection', (conn) => {
-        const key = `rtc:${conn.peer}`;
-        const entry: PeerEntry = {
-          transport: 'webrtc',
-          conn,
-          clientId: conn.peer,
-          name: 'Participant',
-          avatarColor: pickColor(conn.peer),
-          isWriting: false,
-        };
-        peersRef.current.set(key, entry);
-
-        const onReady = () => {
-          broadcastFromHost();
-        };
-
-        if (conn.open) onReady();
-        else conn.on('open', onReady);
-
-        conn.on('data', (data) => {
-          handleIncomingClientMsg(key, entry, data as ClientToHostMessage);
-        });
-
-        const cleanup = () => {
-          peersRef.current.delete(key);
-          broadcastFromHost();
-        };
-        conn.on('close', cleanup);
-        conn.on('error', cleanup);
-      });
-
-      peer.on('error', (err) => {
-        if (closed) return;
-        if (err.type === 'unavailable-id') {
-          setError('Another tab is already hosting this room ID.');
-        } else {
-          setConnected(false);
-        }
-      });
-
-      peer.on('disconnected', () => {
-        if (!closed) {
-          setConnected(false);
-          window.setTimeout(() => {
-            if (!closed && !peer.destroyed) peer.reconnect();
-          }, 2000);
-        }
-      });
-
-      const timerInterval = window.setInterval(() => {
-        const r = roomRef.current;
-        if (!r || !r.timer.running || !r.timer.endAt) return;
-        const rem = Math.max(0, Math.ceil((r.timer.endAt - Date.now()) / 1000));
-        if (rem === 0) {
-          r.timer = { ...r.timer, remainingSec: 0, running: false, endAt: null };
-          broadcastFromHost();
-        }
-      }, 1000);
-
-      return () => {
-        closed = true;
-        window.clearInterval(timerInterval);
-        peersRef.current.clear();
-        bc?.close();
-        bcRef.current = null;
-        peer.destroy();
-      };
     }
 
-    // Participant mode
-    setStatusText('Connecting to Facilitator...');
-
-    // 1. Same-browser fast path via BroadcastChannel
-    if (bc) {
-      bc.onmessage = (ev: MessageEvent<BroadcastEnvelope>) => {
-        if (closed || ev.data?.dir !== 'h2c' || ev.data.to !== clientId) return;
-        if (ev.data.payload.type === 'board_state') {
-          bcConnectedRef.current = true;
-          gotBoardRef.current = true;
-          setConnected(true);
-          setError(null);
-          setBoard(ev.data.payload.board);
-        }
-      };
-      const helloEnv: BroadcastEnvelope = {
-        dir: 'c2h',
-        from: clientId,
-        payload: { type: 'hello', clientId, name: hostNameRef.current },
-      };
-      bc.postMessage(helloEnv);
-    }
-
-    // 2. Cross-browser / cross-device WebRTC path via PeerJS
-    const peer = new Peer(PEER_OPTIONS);
-    let helloInterval: number | undefined;
+    let helloTimer: number | undefined;
+    let heartbeatTimer: number | undefined;
     let connectTimeout: number | undefined;
+    let hostTimerInterval: number | undefined;
+    const reconnectTimers = new Set<number>();
 
-    const startTimeout = () => {
-      if (connectTimeout) window.clearTimeout(connectTimeout);
-      connectTimeout = window.setTimeout(() => {
-        if (!closed && !gotBoardRef.current) {
-          setError(
-            'Timed out connecting to the Facilitator. Make sure the Facilitator still has the retro tab open and neither side is blocking WebRTC.'
-          );
+    const updateConnectedFlag = () => {
+      const openCount = Array.from(socketsRef.current).filter(
+        (ws) => ws.readyState === WebSocket.OPEN
+      ).length;
+      if (openCount > 0) {
+        setConnected(true);
+        if (!isHost && !gotBoardRef.current) {
+          setStatusText(`Connected to ${openCount} relay(s), waiting for Facilitator...`);
         }
-      }, 15000);
+      } else {
+        setConnected(false);
+      }
     };
 
-    startTimeout();
+    const connectRelay = (url: string) => {
+      if (closed) return;
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(url);
+      } catch {
+        return;
+      }
+      socketsRef.current.add(ws);
 
-    const connectToHost = () => {
-      if (closed || peer.destroyed || bcConnectedRef.current) return;
-      setStatusText('Negotiating peer-to-peer connection...');
+      ws.onopen = () => {
+        if (closed) {
+          ws.close();
+          return;
+        }
+        updateConnectedFlag();
+        const subId = `syncro_${Math.random().toString(36).slice(2, 8)}`;
+        ws.send(JSON.stringify(['REQ', subId, { kinds: [EPHEMERAL_KIND], '#t': [roomId] }]));
 
-      const conn = peer.connect(roomId, {
-        reliable: true,
-        serialization: 'json',
-      });
-      clientConnRef.current = conn;
-
-      const sendHello = () => {
-        if (!conn.open) return;
-        const hello: ClientToHostMessage = {
-          type: 'hello',
-          clientId,
-          name: hostNameRef.current,
-        };
-        conn.send(hello);
+        if (!isHost) {
+          void publishEnvelope({
+            dir: 'c2h',
+            from: clientId,
+            payload: { type: 'hello', clientId, name: hostNameRef.current },
+          });
+        }
       };
 
-      const onOpen = () => {
+      ws.onmessage = async (event) => {
         if (closed) return;
-        setConnected(true);
-        setStatusText('Waiting for board state...');
+        try {
+          const parsed = JSON.parse(String(event.data));
+          if (!Array.isArray(parsed) || parsed[0] !== 'EVENT') return;
+          const ev = parsed[2] as NostrEvent | undefined;
+          if (!ev?.id || !ev.content) return;
+          if (seenEventIdsRef.current.has(ev.id)) return;
+          seenEventIdsRef.current.add(ev.id);
+          if (seenEventIdsRef.current.size > 2000) {
+            const first = seenEventIdsRef.current.values().next().value;
+            if (first) seenEventIdsRef.current.delete(first);
+          }
+
+          const key = cryptoKeyRef.current;
+          if (!key) return;
+          const env = await decryptEnvelope(key, ev.content);
+          if (env) handleEnvelope(env);
+        } catch {
+          // ignore malformed frames
+        }
+      };
+
+      const scheduleReconnect = () => {
+        socketsRef.current.delete(ws);
+        updateConnectedFlag();
+        if (closed) return;
+        const t = window.setTimeout(() => {
+          reconnectTimers.delete(t);
+          connectRelay(url);
+        }, 3000);
+        reconnectTimers.add(t);
+      };
+
+      ws.onclose = scheduleReconnect;
+      ws.onerror = () => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      };
+    };
+
+    void importRoomKey(roomKey).then((key) => {
+      if (closed) return;
+      cryptoKeyRef.current = key;
+
+      for (const url of RELAY_URLS) {
+        connectRelay(url);
+      }
+
+      if (!isHost) {
+        // Immediate BroadcastChannel hello + periodic retry until board arrives
+        const sendHello = () =>
+          void publishEnvelope({
+            dir: 'c2h',
+            from: clientId,
+            payload: { type: 'hello', clientId, name: hostNameRef.current },
+          });
         sendHello();
-        if (helloInterval) window.clearInterval(helloInterval);
-        helloInterval = window.setInterval(() => {
+        helloTimer = window.setInterval(() => {
           if (closed || gotBoardRef.current) {
-            if (helloInterval) window.clearInterval(helloInterval);
+            if (helloTimer) window.clearInterval(helloTimer);
             return;
           }
           sendHello();
-        }, 1200);
-      };
+        }, 1500);
 
-      if (conn.open) onOpen();
-      else conn.on('open', onOpen);
+        // Periodic presence heartbeat every 30s
+        heartbeatTimer = window.setInterval(() => {
+          if (!closed && gotBoardRef.current) sendHello();
+        }, 30_000);
 
-      conn.on('data', (data) => {
-        const msg = data as HostToClientMessage;
-        if (msg?.type === 'board_state' && msg.board) {
-          gotBoardRef.current = true;
-          if (connectTimeout) window.clearTimeout(connectTimeout);
-          if (helloInterval) window.clearInterval(helloInterval);
-          setConnected(true);
-          setError(null);
-          setBoard(msg.board);
-        }
-      });
-
-      conn.on('iceStateChanged', (state) => {
-        if (closed || gotBoardRef.current) return;
-        if (state === 'failed' || state === 'disconnected') {
-          setStatusText('Peer connection stalled, retrying...');
-        }
-      });
-
-      conn.on('close', () => {
-        if (closed || bcConnectedRef.current) return;
-        setConnected(false);
-        window.setTimeout(connectToHost, 2000);
-      });
-
-      conn.on('error', (err) => {
-        if (closed || bcConnectedRef.current) return;
-        setConnected(false);
-        if (!gotBoardRef.current) {
-          setError(`Connection error: ${err.message || err.type || 'WebRTC failed'}`);
-        }
-      });
-    };
-
-    peer.on('open', () => {
-      if (!closed && !bcConnectedRef.current) {
-        connectToHost();
-      }
-    });
-
-    peer.on('error', (err) => {
-      if (closed || bcConnectedRef.current) return;
-      if (err.type === 'peer-unavailable') {
-        setError(
-          'Could not reach the Facilitator. Make sure the Facilitator still has the retro tab open.'
-        );
-      } else if (!gotBoardRef.current) {
-        setError(
-          `Signaling error (${err.type || 'network'}). Check that WebSockets/WebRTC are allowed on your network.`
-        );
+        connectTimeout = window.setTimeout(() => {
+          if (!closed && !gotBoardRef.current) {
+            setError(
+              'Could not reach the Facilitator. Make sure the Facilitator still has the retro tab open.'
+            );
+          }
+        }, 15_000);
       } else {
-        setConnected(false);
+        hostTimerInterval = window.setInterval(() => {
+          const r = roomRef.current;
+          if (!r || !r.timer.running || !r.timer.endAt) return;
+          const rem = Math.max(0, Math.ceil((r.timer.endAt - Date.now()) / 1000));
+          if (rem === 0) {
+            r.timer = { ...r.timer, remainingSec: 0, running: false, endAt: null };
+            broadcastFromHost();
+          }
+        }, 1000);
       }
     });
 
     return () => {
       closed = true;
-      if (helloInterval) window.clearInterval(helloInterval);
+      if (helloTimer) window.clearInterval(helloTimer);
+      if (heartbeatTimer) window.clearInterval(heartbeatTimer);
       if (connectTimeout) window.clearTimeout(connectTimeout);
-      clientConnRef.current = null;
+      if (hostTimerInterval) window.clearInterval(hostTimerInterval);
+      for (const t of reconnectTimers) window.clearTimeout(t);
+      reconnectTimers.clear();
+      for (const ws of socketsRef.current) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+      socketsRef.current.clear();
       bc?.close();
       bcRef.current = null;
-      peer.destroy();
     };
-  }, [roomId, isHost, clientId, attempt, getPresenceList, broadcastFromHost, handleIncomingClientMsg]);
+  }, [
+    roomId,
+    roomKey,
+    isHost,
+    clientId,
+    attempt,
+    getPresenceList,
+    broadcastFromHost,
+    handleIncomingClientMsg,
+    publishEnvelope,
+  ]);
 
   const dispatch = useCallback(
     (action: RoomAction) => {
@@ -458,10 +499,14 @@ export function useP2PRoom(roomId: string, displayName: string) {
         );
         if (changed) broadcastFromHost();
       } else {
-        sendToHost({ type: 'action', action });
+        void publishEnvelope({
+          dir: 'c2h',
+          from: clientId,
+          payload: { type: 'action', action },
+        });
       }
     },
-    [isHost, clientId, myColor, broadcastFromHost, sendToHost]
+    [isHost, clientId, myColor, broadcastFromHost, publishEnvelope]
   );
 
   const sendWriting = useCallback(
@@ -472,10 +517,14 @@ export function useP2PRoom(roomId: string, displayName: string) {
           broadcastFromHost();
         }
       } else {
-        sendToHost({ type: 'writing', isWriting });
+        void publishEnvelope({
+          dir: 'c2h',
+          from: clientId,
+          payload: { type: 'writing', isWriting },
+        });
       }
     },
-    [isHost, broadcastFromHost, sendToHost]
+    [isHost, clientId, broadcastFromHost, publishEnvelope]
   );
 
   const retry = useCallback(() => {
