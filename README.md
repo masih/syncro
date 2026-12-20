@@ -1,8 +1,8 @@
 # Syncro
 
-Stateless, pure-browser retrospective board for engineering teams. No backend, no accounts, no database — share a link, run the retro, export Markdown.
+> Overengineered cryptography for a 30-minute therapy session; as Alan Turing intended.
 
-**Live:** https://masih.github.io/syncro/
+Stateless, pure-browser retrospective board for engineering teams. No backend, no accounts, no database — share a link, run the retro, export Markdown.
 
 ## What it does
 
@@ -30,3 +30,5 @@ npm run build      # static production bundle in dist/
 ```
 
 Deployed automatically to GitHub Pages via `.github/workflows/pages.yml` when pushing to `main` (requires **Settings → Pages → Source: GitHub Actions**).
+
+PRs welcome.
