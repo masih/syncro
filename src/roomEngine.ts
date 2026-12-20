@@ -426,6 +426,7 @@ export function applyRoomAction(
   switch (action.type) {
     case 'set_phase': {
       if (!isFac) return false;
+      if (room.status === 'closed' && action.phase !== 'close') return false;
       room.phase = action.phase;
       if (action.phase !== 'checkin' && action.phase !== 'write') {
         room.settings.cardsRevealed = true;
@@ -443,7 +444,7 @@ export function applyRoomAction(
     }
 
     case 'update_settings': {
-      if (!isFac) return false;
+      if (!isFac || room.status === 'closed') return false;
       if (typeof action.patch.cardsRevealed === 'boolean') {
         room.settings.cardsRevealed = action.patch.cardsRevealed;
       }
@@ -457,14 +458,14 @@ export function applyRoomAction(
     }
 
     case 'set_focus': {
-      if (!isFac) return false;
+      if (!isFac || room.status === 'closed') return false;
       room.focusedItemId = action.itemId;
       room.focusedItemType = action.itemType;
       return true;
     }
 
     case 'timer': {
-      if (!isFac) return false;
+      if (!isFac || room.status === 'closed') return false;
       if (action.action === 'start') {
         const secs = Math.max(
           5,

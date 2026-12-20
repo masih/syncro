@@ -79,7 +79,7 @@ type ClientToHostMessage =
       saltB64: string;
     };
 
-type HostToClientMessage = { type: 'board_state'; board: RetroBoardState };
+type HostToClientMessage = { type: 'board_state'; seq: number; board: RetroBoardState };
 
 type WireEnvelope =
   | { dir: 'c2h'; from: string; payload: ClientToHostMessage }
@@ -218,8 +218,9 @@ export function useP2PRoom(
   const groupCryptoKeysRef = useRef<Map<number, CryptoKey>>(new Map());
 
   // PQ ML-DSA-65 Facilitator sequence counters + latest verified signed Facilitator state snapshot
-  const facSeqOutRef = useRef(0);
+  const facSeqOutRef = useRef(Date.now());
   const facSeqSeenRef = useRef(0);
+  const lastBoardSeqRef = useRef(0);
   const signedFacSnapshotRef = useRef<SignedFacSnapshot | null>(null);
   const signedKemOfferCacheRef = useRef<{ kemPubKeyB64: string; sig: string } | null>(null);
 
@@ -355,6 +356,7 @@ export function useP2PRoom(
         env.dir === 'crdt_update' ||
         env.dir === 'crdt_sync_res' ||
         env.dir === 'fac_control' ||
+        env.dir === 'fac_state_sync' ||
         env.dir === 'broadcast_card_keys' ||
         env.dir === 'broadcast_vote_proof' ||
         env.dir === 'presence'
@@ -463,10 +465,14 @@ export function useP2PRoom(
       )
     );
 
+    facSeqOutRef.current = Math.max(facSeqOutRef.current + 1, Date.now());
+    const seq = facSeqOutRef.current;
+
     for (const entry of peersRef.current.values()) {
       if (entry.clientId === clientId) continue;
       const msg: HostToClientMessage = {
         type: 'board_state',
+        seq,
         board: buildBoardState(room, entry.clientId, 'participant', presence),
       };
       void publishEnvelope({ dir: 'h2c', to: entry.clientId, payload: msg });
@@ -474,6 +480,7 @@ export function useP2PRoom(
     if (room.status === 'closed') {
       const closedMsg: HostToClientMessage = {
         type: 'board_state',
+        seq,
         board: buildBoardState(room, '*', 'participant', presence),
       };
       void publishEnvelope({ dir: 'h2c', to: '*', payload: closedMsg });
@@ -861,7 +868,10 @@ export function useP2PRoom(
           setError('Hosted room data not found in this tab.');
           return;
         }
-        store.initFromRoom(JSON.parse(raw) as RetroRoom);
+        const initSeq = Math.max(facSeqOutRef.current + 1, Date.now());
+        facSeqOutRef.current = initSeq;
+        facSeqSeenRef.current = initSeq;
+        store.initFromRoom(JSON.parse(raw) as RetroRoom, initSeq);
       }
       if (store.hasMeta()) {
         renderCrdtBoard();
@@ -1074,11 +1084,10 @@ export function useP2PRoom(
           if (!sigOk) return;
 
           // Facilitator is the sole authority for facState and never overwrites it from peer replies;
-          // Participants only apply strictly newer snapshots so stale peer caches never revert phases.
-          if (!isHost && (snap.seq > facSeqSeenRef.current || !crdtRef.current.hasMeta())) {
+          // CrdtRoomStore enforces strict monotonicity and terminal closed/reveal immutability.
+          if (!isHost && crdtRef.current.setVerifiedFacilitatorState(snap.state, snap.seq)) {
             facSeqSeenRef.current = Math.max(facSeqSeenRef.current, snap.seq);
             signedFacSnapshotRef.current = snap;
-            crdtRef.current.setVerifiedFacilitatorState(snap.state);
           }
           crdtRef.current.applyRemoteUpdate(env.updateB64);
           if (crdtRef.current.hasMeta()) {
@@ -1111,10 +1120,11 @@ export function useP2PRoom(
             snap.signatureB64
           );
           if (!sigOk) return;
-          facSeqSeenRef.current = Math.max(facSeqSeenRef.current, snap.seq);
-          signedFacSnapshotRef.current = snap;
-          crdtRef.current.setVerifiedFacilitatorState(snap.state);
-          renderCrdtBoard();
+          if (crdtRef.current.setVerifiedFacilitatorState(snap.state, snap.seq)) {
+            facSeqSeenRef.current = Math.max(facSeqSeenRef.current, snap.seq);
+            signedFacSnapshotRef.current = snap;
+            renderCrdtBoard();
+          }
           return;
         }
 
@@ -1161,6 +1171,15 @@ export function useP2PRoom(
           handleIncomingClientMsg(env.from, env.payload);
         } else if (!isHost && env.dir === 'h2c' && (env.to === clientId || env.to === '*')) {
           if (env.payload.type === 'board_state') {
+            const incomingSeq = typeof env.payload.seq === 'number' ? env.payload.seq : Date.now();
+            if (incomingSeq <= lastBoardSeqRef.current) return;
+            if (
+              lastRemoteBoardRef.current?.status === 'closed' &&
+              env.payload.board.status !== 'closed'
+            ) {
+              return;
+            }
+            lastBoardSeqRef.current = incomingSeq;
             gotBoardRef.current = true;
             setConnected(true);
             setError(null);
@@ -1368,7 +1387,6 @@ export function useP2PRoom(
           const rem = Math.max(0, Math.ceil((r.timer.endAt - Date.now()) / 1000));
           if (rem === 0) {
             if (crdtEnabled && crdtRef.current) {
-              const facId = loadFacilitatorIdentity(roomId);
               const timerAct: RoomAction = { type: 'timer', action: 'pause' };
               crdtRef.current.applyAction(
                 { clientId, name: myNameRef.current, avatarColor: myColor, role: 'facilitator' },
@@ -1378,19 +1396,11 @@ export function useP2PRoom(
               facSeqOutRef.current = Math.max(facSeqOutRef.current + 1, Date.now());
               facSeqSeenRef.current = facSeqOutRef.current;
               renderCrdtBoard();
-              if (facId) {
-                const sig = signFacilitatorCommand(facId.secretKeyB64, {
-                  roomId,
-                  seq: facSeqOutRef.current,
-                  action: timerAct,
-                });
+              if (signedFacSnapshotRef.current) {
                 void publishEnvelope({
-                  dir: 'fac_control',
+                  dir: 'fac_state_sync',
                   from: clientId,
-                  seq: facSeqOutRef.current,
-                  action: timerAct,
-                  publicKeyB64: facId.publicKeyB64,
-                  signatureB64: sig,
+                  signedFacSnapshot: signedFacSnapshotRef.current,
                 });
               }
             } else if (roomRef.current) {
@@ -1549,7 +1559,6 @@ export function useP2PRoom(
 
           if (isFacilitatorOnlyAction(preparedAction)) {
             if (!isHost) return;
-            const facId = loadFacilitatorIdentity(roomId);
             store.applyAction(
               { clientId, name: myNameRef.current, avatarColor: myColor, role: 'facilitator' },
               preparedAction,
@@ -1558,33 +1567,15 @@ export function useP2PRoom(
             facSeqOutRef.current = Math.max(facSeqOutRef.current + 1, Date.now());
             facSeqSeenRef.current = facSeqOutRef.current;
             renderCrdtBoard();
-            if (facId) {
-              const seq = facSeqOutRef.current;
-              const sig = signFacilitatorCommand(facId.secretKeyB64, {
-                roomId,
-                seq,
-                action: preparedAction,
-              });
+            if (signedFacSnapshotRef.current) {
+              const snap = signedFacSnapshotRef.current;
               void publishEnvelope({
-                dir: 'fac_control',
+                dir: 'fac_state_sync',
                 from: clientId,
-                seq,
-                action: preparedAction,
-                publicKeyB64: facId.publicKeyB64,
-                signatureB64: sig,
+                signedFacSnapshot: snap,
               });
-              // On Close, also push authoritative signed snapshot (+ 1.5s retry) so no peer is left on Actions
-              if (
-                preparedAction.type === 'set_phase' &&
-                preparedAction.phase === 'close' &&
-                signedFacSnapshotRef.current
-              ) {
-                const snap = signedFacSnapshotRef.current;
-                void publishEnvelope({
-                  dir: 'fac_state_sync',
-                  from: clientId,
-                  signedFacSnapshot: snap,
-                });
+              // Redundant re-broadcast on Close so no peer is left on Actions if a relay drops a frame
+              if (preparedAction.type === 'set_phase' && preparedAction.phase === 'close') {
                 window.setTimeout(() => {
                   void publishEnvelope({
                     dir: 'fac_state_sync',

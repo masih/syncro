@@ -75,6 +75,7 @@ export interface SignedControlRecord {
 export class CrdtRoomStore {
   readonly doc: Y.Doc;
   private facState: FacilitatorControlState | null = null;
+  private facSeq = -1;
   private readonly cards: Y.Map<InternalCard>;
   private readonly groups: Y.Map<InternalGroup>;
   private readonly votes: Y.Map<InternalVote>;
@@ -102,12 +103,32 @@ export class CrdtRoomStore {
     return this.facState ? structuredClone(this.facState) : null;
   }
 
-  /** Set Facilitator-controlled state ONLY from an ML-DSA-65-verified snapshot or local Host init. */
-  setVerifiedFacilitatorState(state: FacilitatorControlState): void {
-    this.facState = structuredClone(state);
+  getFacSeq(): number {
+    return this.facSeq;
   }
 
-  initFromRoom(room: RetroRoom): void {
+  /**
+   * Set Facilitator-controlled state ONLY from an ML-DSA-65-verified snapshot or local Host init.
+   * Enforces strict sequence monotonicity and terminal `closed` / reveal immutability so stale
+   * or out-of-order peer snapshots can never revert phase, reveal state, or closed status.
+   */
+  setVerifiedFacilitatorState(state: FacilitatorControlState, seq: number): boolean {
+    if (this.facState !== null && seq <= this.facSeq) {
+      return false;
+    }
+    if (this.facState?.status === 'closed' && state.status !== 'closed') {
+      return false;
+    }
+    const next = structuredClone(state);
+    if (this.facState?.settings.cardsRevealed) next.settings.cardsRevealed = true;
+    if (this.facState?.settings.votesRevealed) next.settings.votesRevealed = true;
+    this.facState = next;
+    this.facSeq = seq;
+    return true;
+  }
+
+  initFromRoom(room: RetroRoom, initialSeq = Date.now()): void {
+    this.facSeq = initialSeq;
     this.facState = {
       id: room.id,
       title: room.title,
