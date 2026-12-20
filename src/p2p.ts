@@ -221,6 +221,7 @@ export function useP2PRoom(
   const facSeqOutRef = useRef(0);
   const facSeqSeenRef = useRef(0);
   const signedFacSnapshotRef = useRef<SignedFacSnapshot | null>(null);
+  const signedKemOfferCacheRef = useRef<{ kemPubKeyB64: string; sig: string } | null>(null);
 
   // Commit-reveal local secrets
   const sealedCardsRef = useRef<Record<string, SealedCardSecret>>(loadSealedCardSecrets(roomId));
@@ -426,7 +427,12 @@ export function useP2PRoom(
     if (isHost) {
       saveHostedRoomData(roomId, JSON.stringify(snap));
       const facState = store.getFacilitatorState();
-      if (facState) signCurrentFacSnapshot(facState);
+      if (
+        facState &&
+        (!signedFacSnapshotRef.current || signedFacSnapshotRef.current.seq !== facSeqOutRef.current)
+      ) {
+        signCurrentFacSnapshot(facState);
+      }
     }
     const presence = getPresenceList();
     setBoard(
@@ -479,11 +485,17 @@ export function useP2PRoom(
     const facId = loadFacilitatorIdentity(roomId);
     if (!facId) return;
     const kemPubKeyB64 = hostKemPairRef.current.publicKeyB64;
-    const sig = signFacilitatorCommand(facId.secretKeyB64, {
-      type: 'kem_offer',
-      roomId,
-      kemPubKeyB64,
-    });
+    let sig: string;
+    if (signedKemOfferCacheRef.current?.kemPubKeyB64 === kemPubKeyB64) {
+      sig = signedKemOfferCacheRef.current.sig;
+    } else {
+      sig = signFacilitatorCommand(facId.secretKeyB64, {
+        type: 'kem_offer',
+        roomId,
+        kemPubKeyB64,
+      });
+      signedKemOfferCacheRef.current = { kemPubKeyB64, sig };
+    }
     void publishEnvelope({
       dir: 'kem_offer',
       from: clientId,
@@ -769,28 +781,31 @@ export function useP2PRoom(
     publishEnvelope,
   ]);
 
-  // Keep display name updated live
+  // Keep display name updated live (debounced to avoid relay spam while typing)
   useEffect(() => {
     myNameRef.current = safeName;
-    if (crdtEnabled) {
-      if (crdtRef.current?.hasMeta()) renderCrdtBoard();
-      void publishEnvelope({
-        dir: 'presence',
-        from: clientId,
-        name: safeName,
-        avatarColor: myColor,
-        role: isHost ? 'facilitator' : 'participant',
-        isWriting: myWritingRef.current,
-      });
-    } else if (isHost && roomRef.current) {
-      broadcastFromHost();
-    } else if (!isHost) {
-      void publishEnvelope({
-        dir: 'c2h',
-        from: clientId,
-        payload: { type: 'hello', clientId, name: safeName },
-      });
-    }
+    if (crdtEnabled && crdtRef.current?.hasMeta()) renderCrdtBoard();
+    const t = window.setTimeout(() => {
+      if (crdtEnabled) {
+        void publishEnvelope({
+          dir: 'presence',
+          from: clientId,
+          name: safeName,
+          avatarColor: myColor,
+          role: isHost ? 'facilitator' : 'participant',
+          isWriting: myWritingRef.current,
+        });
+      } else if (isHost && roomRef.current) {
+        broadcastFromHost();
+      } else if (!isHost) {
+        void publishEnvelope({
+          dir: 'c2h',
+          from: clientId,
+          payload: { type: 'hello', clientId, name: safeName },
+        });
+      }
+    }, 350);
+    return () => window.clearTimeout(t);
   }, [
     safeName,
     isHost,
@@ -1029,7 +1044,10 @@ export function useP2PRoom(
       // CRDT mode envelopes
       if (crdtEnabled && crdtRef.current) {
         if (env.dir === 'crdt_sync_req' && env.from !== clientId) {
-          if (isHost) sendSignedKemOffer();
+          if (isHost && !peerSessionKeysRef.current.has(env.from)) {
+            sendSignedKemOffer();
+            return;
+          }
           if (crdtRef.current.hasMeta() && signedFacSnapshotRef.current) {
             const diff = crdtRef.current.encodeDiffFrom(env.stateVectorB64);
             void publishEnvelope({
@@ -1176,7 +1194,11 @@ export function useP2PRoom(
       }
     };
 
-    const sendJoinHandshake = () => {
+    let lastHandshakeAt = 0;
+    const sendJoinHandshake = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastHandshakeAt < 800) return;
+      lastHandshakeAt = now;
       if (crdtEnabled && crdtRef.current) {
         void publishEnvelope({
           dir: 'presence',
@@ -1186,12 +1208,14 @@ export function useP2PRoom(
           role: isHost ? 'facilitator' : 'participant',
           isWriting: myWritingRef.current,
         });
-        void publishEnvelope({
-          dir: 'crdt_sync_req',
-          from: clientId,
-          stateVectorB64: crdtRef.current.encodeStateVector(),
-        });
-        if (isHost) sendSignedKemOffer();
+        if (!isHost || peersRef.current.size > 0) {
+          void publishEnvelope({
+            dir: 'crdt_sync_req',
+            from: clientId,
+            stateVectorB64: crdtRef.current.encodeStateVector(),
+          });
+        }
+        if (isHost && peersRef.current.size === 0) sendSignedKemOffer();
       } else if (!isHost) {
         void publishEnvelope({
           dir: 'c2h',
@@ -1544,23 +1568,25 @@ export function useP2PRoom(
                 publicKeyB64: facId.publicKeyB64,
                 signatureB64: sig,
               });
-              if (signedFacSnapshotRef.current) {
+              // On Close, also push authoritative signed snapshot (+ 1.5s retry) so no peer is left on Actions
+              if (
+                preparedAction.type === 'set_phase' &&
+                preparedAction.phase === 'close' &&
+                signedFacSnapshotRef.current
+              ) {
                 const snap = signedFacSnapshotRef.current;
                 void publishEnvelope({
                   dir: 'fac_state_sync',
                   from: clientId,
                   signedFacSnapshot: snap,
                 });
-                // Redundant re-broadcast on Close so no peer is left on Actions if a relay drops a frame
-                if (preparedAction.type === 'set_phase' && preparedAction.phase === 'close') {
-                  window.setTimeout(() => {
-                    void publishEnvelope({
-                      dir: 'fac_state_sync',
-                      from: clientId,
-                      signedFacSnapshot: snap,
-                    });
-                  }, 1500);
-                }
+                window.setTimeout(() => {
+                  void publishEnvelope({
+                    dir: 'fac_state_sync',
+                    from: clientId,
+                    signedFacSnapshot: snap,
+                  });
+                }, 1500);
               }
             }
           } else {
