@@ -176,6 +176,18 @@ export interface PresenceUser {
   isWriting: boolean;
 }
 
+export interface ParticipantStat {
+  clientId: string;
+  name: string;
+  avatarColor: string;
+  role: 'facilitator' | 'participant';
+  checkedIn: boolean;
+  cardsCount: number;
+  votesUsed: number;
+  votesLeft: number;
+  isWriting: boolean;
+}
+
 export interface RetroSummary {
   generatedAt: string;
   title: string;
@@ -228,6 +240,7 @@ export interface RetroBoardState {
   actionItems: ActionItem[];
   moodRatings: MoodRating[];
   presence: PresenceUser[];
+  participantStats: ParticipantStat[];
 }
 
 export interface SavedRetroOutcome {

@@ -6,6 +6,7 @@ import {
   type Column,
   type Comment,
   type MoodRating,
+  type ParticipantStat,
   type PresenceUser,
   type RetroBoardState,
   type RetroPhase,
@@ -391,6 +392,40 @@ export function buildBoardState(
     remainingSec = Math.max(0, Math.ceil((room.timer.endAt - Date.now()) / 1000));
   }
 
+  // Per-participant participation stats (safe during blind Write & Vote: uses only counts, never content/targets)
+  const moodSet = new Set(room.moodRatings.map((m) => m.clientId));
+  const cardCounts = new Map<string, number>();
+  for (const c of room.cards) {
+    cardCounts.set(c.authorId, (cardCounts.get(c.authorId) ?? 0) + 1);
+  }
+  const revealedVoteCounts = new Map<string, number>();
+  for (const v of room.votes) {
+    revealedVoteCounts.set(v.clientId, (revealedVoteCounts.get(v.clientId) ?? 0) + 1);
+  }
+  const maxVotes = room.settings.votesPerUser;
+  const participantStats: ParticipantStat[] = presence.map((p) => {
+    let used = revealedVoteCounts.get(p.clientId) ?? 0;
+    if (!showVotes) {
+      const committed = room.voteCommits?.[p.clientId]?.count ?? 0;
+      if (committed > used) used = committed;
+      if (p.clientId === viewerClientId && localBlindVotes && localBlindVotes.length > used) {
+        used = localBlindVotes.length;
+      }
+    }
+    const clampedUsed = Math.min(maxVotes, used);
+    return {
+      clientId: p.clientId,
+      name: p.name,
+      avatarColor: p.avatarColor,
+      role: p.role,
+      checkedIn: moodSet.has(p.clientId),
+      cardsCount: room.settings.anonymous ? 0 : (cardCounts.get(p.clientId) ?? 0),
+      votesUsed: clampedUsed,
+      votesLeft: Math.max(0, maxVotes - clampedUsed),
+      isWriting: p.isWriting,
+    };
+  });
+
   return {
     id: room.id,
     title: room.title,
@@ -412,6 +447,7 @@ export function buildBoardState(
     actionItems: room.actionItems,
     moodRatings: room.moodRatings,
     presence,
+    participantStats,
   };
 }
 

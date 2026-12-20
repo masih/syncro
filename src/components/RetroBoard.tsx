@@ -934,6 +934,17 @@ export function RetroBoard({
                     >
                       <span className="opacity-70">{idx + 1}.</span>
                       <span>{p.shortLabel}</span>
+                      {p.id === 'actions' && board.actionItems.length > 0 && (
+                        <span
+                          className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold ${
+                            isCurrent
+                              ? 'bg-white/20 text-white'
+                              : 'bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                          }`}
+                        >
+                          {board.actionItems.length}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -1002,6 +1013,120 @@ export function RetroBoard({
                 </span>
               )}
             </div>
+
+            {/* Facilitator Participation Stats Bar */}
+            {isFacilitator &&
+              !isClosed &&
+              (phase === 'checkin' || phase === 'write' || phase === 'vote') &&
+              board.participantStats &&
+              board.participantStats.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-[var(--border)]/60 text-xs">
+                  {phase === 'checkin' && (
+                    <>
+                      <span className="font-semibold text-[var(--text-muted)] shrink-0">
+                        Check-in:{' '}
+                        <span className="text-[var(--text)]">
+                          {board.participantStats.filter((s) => s.checkedIn).length}/
+                          {board.participantStats.length}
+                        </span>
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {board.participantStats.map((s) => (
+                          <span
+                            key={s.clientId}
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium border ${
+                              s.checkedIn
+                                ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                                : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)]'
+                            }`}
+                          >
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: s.avatarColor }}
+                            />
+                            {s.name}
+                            <span className="opacity-80">{s.checkedIn ? '✓' : '· waiting'}</span>
+                          </span>
+                        ))}
+                      </div>
+                    </>
+                  )}
+
+                  {phase === 'write' && (
+                    <>
+                      <span className="font-semibold text-[var(--text-muted)] shrink-0">
+                        Write:{' '}
+                        <span className="text-[var(--text)]">
+                          {board.cards.length} {board.cards.length === 1 ? 'card' : 'cards'}
+                        </span>
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {board.participantStats.map((s) => (
+                          <span
+                            key={s.clientId}
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium border ${
+                              s.isWriting
+                                ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                                : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)]'
+                            }`}
+                          >
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: s.avatarColor }}
+                            />
+                            {s.name}
+                            {!board.settings.anonymous && (
+                              <span className="opacity-80">
+                                · {s.cardsCount} {s.cardsCount === 1 ? 'card' : 'cards'}
+                              </span>
+                            )}
+                            {s.isWriting && (
+                              <span className="text-emerald-600 dark:text-emerald-400">· typing…</span>
+                            )}
+                          </span>
+                        ))}
+                      </div>
+                    </>
+                  )}
+
+                  {phase === 'vote' && (
+                    <>
+                      <span className="font-semibold text-[var(--text-muted)] shrink-0">
+                        Voting:{' '}
+                        <span className="text-[var(--text)]">
+                          {board.participantStats.filter((s) => s.votesLeft === 0).length}/
+                          {board.participantStats.length} done
+                        </span>
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {board.participantStats.map((s) => (
+                          <span
+                            key={s.clientId}
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium border ${
+                              s.votesLeft === 0
+                                ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                                : s.votesUsed > 0
+                                  ? 'border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300'
+                                  : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)]'
+                            }`}
+                          >
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: s.avatarColor }}
+                            />
+                            {s.name}
+                            <span className="opacity-85">
+                              {s.votesLeft === 0
+                                ? `✓ ${s.votesUsed}/${board.settings.votesPerUser}`
+                                : `· ${s.votesLeft} left`}
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
           </div>
         </div>
       </div>
@@ -1457,6 +1582,64 @@ export function RetroBoard({
                       </div>
                     </form>
                   )}
+
+                  {/* Live Actions captured during Discuss */}
+                  {(() => {
+                    const topicCardIds = new Set(
+                      focusedItem.type === 'card'
+                        ? [focusedItem.id]
+                        : focusedItem.cards.map((c) => c.id)
+                    );
+                    const topicActions = board.actionItems.filter(
+                      (a) => a.sourceCardId && topicCardIds.has(a.sourceCardId)
+                    );
+                    if (topicActions.length === 0 && board.actionItems.length === 0) return null;
+                    return (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                            {topicActions.length > 0
+                              ? `Actions for this topic (${topicActions.length})`
+                              : `Actions captured (${board.actionItems.length})`}
+                          </span>
+                          {board.actionItems.length > topicActions.length && (
+                            <span className="text-[var(--text-muted)]">
+                              {board.actionItems.length} total across retro
+                            </span>
+                          )}
+                        </div>
+                        {topicActions.length > 0 && (
+                          <div className="space-y-1.5">
+                            {topicActions.map((a) => (
+                              <div
+                                key={a.id}
+                                className="group/act flex items-center justify-between gap-2 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20 px-3 py-2 text-xs"
+                              >
+                                <div className="min-w-0">
+                                  <span className="font-medium text-[var(--text)]">{a.title}</span>
+                                  {a.ownerName && (
+                                    <span className="ml-2 text-[var(--text-muted)]">
+                                      — {a.ownerName}
+                                    </span>
+                                  )}
+                                </div>
+                                {!isClosed && (
+                                  <button
+                                    type="button"
+                                    onClick={() => dispatch({ type: 'delete_action', actionId: a.id })}
+                                    title="Delete action"
+                                    className="p-1 text-[var(--text-muted)] hover:text-rose-500 opacity-0 group-hover/act:opacity-100 focus:opacity-100 transition-opacity cursor-pointer shrink-0"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {/* Discussion Notes */}
                   <div className="border-t border-[var(--border)] pt-4 space-y-3">
