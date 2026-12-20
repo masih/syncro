@@ -1754,195 +1754,328 @@ export function RetroBoard({
           </div>
         )}
 
-        {/* ACTIONS */}
-        {phase === 'actions' && (
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <div className="lg:col-span-6 space-y-3">
-              <h2 className="text-sm font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                Turn cards into action items
-              </h2>
-              <div className="space-y-2.5">
-                {discussItems.map((it) => (
-                  <div
-                    key={`${it.type}:${it.id}`}
-                    className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5 flex items-start justify-between gap-3"
-                  >
-                    <div className="space-y-1 min-w-0">
-                      <div className="text-sm font-medium">{it.title}</div>
-                      <div className="text-xs text-[var(--text-muted)]">
-                        {it.columnName} · {it.votes} votes
+        {/* ACTIONS & FINAL REVIEW */}
+        {phase === 'actions' && (() => {
+          const avgMood =
+            board.moodRatings.length > 0
+              ? (
+                  board.moodRatings.reduce((acc, m) => acc + m.rating, 0) /
+                  board.moodRatings.length
+                ).toFixed(1)
+              : null;
+          const unassignedCount = board.actionItems.filter((a) => !a.ownerName?.trim()).length;
+          const topTopics = discussItems.slice(0, 5);
+          const cardById = new Map(board.cards.map((c) => [c.id, c]));
+
+          return (
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              {/* Left: Retro Overview & Recap */}
+              <div className="lg:col-span-5 space-y-4">
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-sm font-semibold">Retro overview</h2>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      {board.templateName}
+                    </span>
+                  </div>
+
+                  {/* Key metrics */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-2.5">
+                    <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5">
+                      <div className="text-[11px] text-[var(--text-muted)]">Participants</div>
+                      <div className="text-lg font-semibold mt-0.5">{board.presence.length}</div>
+                    </div>
+                    <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5">
+                      <div className="text-[11px] text-[var(--text-muted)]">Cards</div>
+                      <div className="text-lg font-semibold mt-0.5">{board.cards.length}</div>
+                    </div>
+                    <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5">
+                      <div className="text-[11px] text-[var(--text-muted)]">Team mood</div>
+                      <div className="text-lg font-semibold mt-0.5">
+                        {avgMood ? `${avgMood} / 5` : '—'}
                       </div>
                     </div>
-                    {!isClosed && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActionTitle(it.title);
-                          setActionSourceCardId(
-                            it.type === 'card' ? it.id : it.cards[0]?.id || null
-                          );
-                        }}
-                        className="rounded-lg border border-blue-300 dark:border-blue-800 text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 px-2.5 py-1.5 text-xs font-medium shrink-0 cursor-pointer"
+                    <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5">
+                      <div className="text-[11px] text-[var(--text-muted)]">Agreed actions</div>
+                      <div className="text-lg font-semibold mt-0.5">{board.actionItems.length}</div>
+                    </div>
+                  </div>
+
+                  {/* Column breakdown */}
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {board.columns.map((col) => {
+                      const count = board.cards.filter((c) => c.columnId === col.id).length;
+                      const style = COL_STYLES[col.color] || COL_STYLES.slate;
+                      return (
+                        <span
+                          key={col.id}
+                          className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${style.badge}`}
+                        >
+                          <span>{col.name}</span>
+                          <span className="opacity-75">· {count}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Top discussed themes & notes recap */}
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold">Top themes &amp; notes</h3>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      {board.comments.length} note{board.comments.length === 1 ? '' : 's'}
+                    </span>
+                  </div>
+                  {topTopics.length === 0 ? (
+                    <p className="text-xs text-[var(--text-muted)]">No cards in this retro yet.</p>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {topTopics.map((it) => {
+                        const notes = board.comments.filter(
+                          (c) => c.targetType === it.type && c.targetId === it.id
+                        );
+                        return (
+                          <div
+                            key={`${it.type}:${it.id}`}
+                            className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 space-y-1.5"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="text-sm font-medium leading-snug">{it.title}</div>
+                              <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 px-2 py-0.5 text-[11px] font-semibold shrink-0">
+                                <ThumbsUp className="w-2.5 h-2.5" /> {it.votes}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-[var(--text-muted)]">
+                              {it.columnName}
+                              {it.type === 'group' ? ` · ${it.cards.length} cards` : ''}
+                            </div>
+                            {notes.length > 0 && (
+                              <div className="pt-1 border-t border-[var(--border)] space-y-1">
+                                {notes.map((n) => (
+                                  <div
+                                    key={n.id}
+                                    className="text-xs text-[var(--text-muted)] leading-snug"
+                                  >
+                                    <span className="font-medium text-[var(--text)]">
+                                      {n.authorName}:
+                                    </span>{' '}
+                                    {n.text}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Right: Agreed Action Items — Edit, Assign & Sign-off */}
+              <div className="lg:col-span-7 space-y-4">
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-base font-semibold">
+                        Agreed actions ({board.actionItems.length})
+                      </h2>
+                      <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                        Click any action to refine wording or assign an owner before closing.
+                      </p>
+                    </div>
+                    {board.actionItems.length > 0 && (
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                          unassignedCount === 0
+                            ? 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300'
+                        }`}
                       >
-                        Make action →
-                      </button>
+                        {unassignedCount === 0
+                          ? 'All assigned'
+                          : `${unassignedCount} unassigned`}
+                      </span>
                     )}
                   </div>
-                ))}
-              </div>
-            </div>
 
-            <div className="lg:col-span-6 space-y-4">
-              {!isClosed && (
-              <form
-                onSubmit={handleCreateAction}
-                className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3"
-              >
-                <h2 className="text-base font-semibold">New action item</h2>
-                <div>
-                  <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
-                    Title
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={actionTitle}
-                    onChange={(e) => setActionTitle(e.target.value)}
-                    placeholder="Concrete next step..."
-                    className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
-                    Owner (optional)
-                  </label>
-                  <input
-                    type="text"
-                    value={actionOwnerName}
-                    onChange={(e) => setActionOwnerName(e.target.value)}
-                    placeholder="e.g. Masih, Alice, @platform..."
-                    className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  className="w-full rounded-lg bg-blue-600 hover:bg-blue-700 text-white py-2 text-sm font-medium cursor-pointer"
-                >
-                  Add action item
-                </button>
-              </form>
-              )}
-
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3">
-                <h3 className="text-sm font-semibold">
-                  Actions for this retro ({board.actionItems.length})
-                </h3>
-                {board.actionItems.length === 0 ? (
-                  <p className="text-xs text-[var(--text-muted)]">No actions added yet.</p>
-                ) : (
-                  <div className="divide-y divide-[var(--border)]">
-                    {board.actionItems.map((a) => {
-                      const isEditingAct = editingActionId === a.id;
-                      if (isEditingAct) {
-                        return (
-                          <div key={a.id} className="py-2.5 space-y-2">
-                            <input
-                              type="text"
-                              autoFocus
-                              value={editingActionTitle}
-                              onChange={(e) => setEditingActionTitle(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') handleSaveActionEdit(a.id);
-                                if (e.key === 'Escape') setEditingActionId(null);
-                              }}
-                              className="w-full rounded-lg border border-blue-500 bg-[var(--bg)] px-2.5 py-1.5 text-sm focus:outline-none"
-                            />
-                            <div className="flex items-center gap-2">
+                  {board.actionItems.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-[var(--border)] bg-[var(--bg)] p-6 text-center text-xs text-[var(--text-muted)]">
+                      No actions captured during Discuss yet. Add any agreed follow-ups below, or
+                      close the retro as-is.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[var(--border)]">
+                      {board.actionItems.map((a) => {
+                        const isEditingAct = editingActionId === a.id;
+                        const sourceCard = a.sourceCardId ? cardById.get(a.sourceCardId) : undefined;
+                        if (isEditingAct) {
+                          return (
+                            <div key={a.id} className="py-3 space-y-2">
                               <input
                                 type="text"
-                                value={editingActionOwner}
-                                onChange={(e) => setEditingActionOwner(e.target.value)}
+                                autoFocus
+                                value={editingActionTitle}
+                                onChange={(e) => setEditingActionTitle(e.target.value)}
                                 onKeyDown={(e) => {
                                   if (e.key === 'Enter') handleSaveActionEdit(a.id);
                                   if (e.key === 'Escape') setEditingActionId(null);
                                 }}
-                                placeholder="Owner (optional)"
-                                className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500"
+                                className="w-full rounded-lg border border-blue-500 bg-[var(--bg)] px-2.5 py-1.5 text-sm focus:outline-none"
                               />
-                              <button
-                                type="button"
-                                onClick={() => setEditingActionId(null)}
-                                className="px-2 py-1 text-xs rounded border border-[var(--border)] cursor-pointer"
-                              >
-                                Cancel
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleSaveActionEdit(a.id)}
-                                className="px-2.5 py-1 text-xs rounded bg-blue-600 text-white font-medium cursor-pointer"
-                              >
-                                Save
-                              </button>
+                              <div className="flex items-center gap-2">
+                                <input
+                                  type="text"
+                                  value={editingActionOwner}
+                                  onChange={(e) => setEditingActionOwner(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') handleSaveActionEdit(a.id);
+                                    if (e.key === 'Escape') setEditingActionId(null);
+                                  }}
+                                  placeholder="Owner (optional)"
+                                  className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingActionId(null)}
+                                  className="px-2 py-1 text-xs rounded border border-[var(--border)] cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveActionEdit(a.id)}
+                                  className="px-2.5 py-1 text-xs rounded bg-blue-600 text-white font-medium cursor-pointer"
+                                >
+                                  Save
+                                </button>
+                              </div>
                             </div>
+                          );
+                        }
+                        return (
+                          <div
+                            key={a.id}
+                            className="group/act py-3 flex items-start justify-between gap-3"
+                          >
+                            <button
+                              type="button"
+                              disabled={isClosed}
+                              onClick={() => {
+                                setEditingActionId(a.id);
+                                setEditingActionTitle(a.title);
+                                setEditingActionOwner(a.ownerName || '');
+                              }}
+                              title="Click to edit action or assign owner"
+                              className="min-w-0 text-left flex-1 cursor-pointer space-y-1"
+                            >
+                              <div className="text-sm font-medium group-hover/act:text-blue-600 dark:group-hover/act:text-blue-400">
+                                {a.title}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 text-xs">
+                                {a.ownerName?.trim() ? (
+                                  <span className="inline-flex items-center rounded-full bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 px-2 py-0.5 text-[11px] font-medium">
+                                    @{a.ownerName}
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 px-2 py-0.5 text-[11px] font-medium">
+                                    Needs owner
+                                  </span>
+                                )}
+                                {sourceCard && (
+                                  <span className="text-[11px] text-[var(--text-muted)] truncate max-w-xs">
+                                    from “{sourceCard.text}”
+                                  </span>
+                                )}
+                              </div>
+                            </button>
+                            {!isClosed && (
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingActionId(a.id);
+                                    setEditingActionTitle(a.title);
+                                    setEditingActionOwner(a.ownerName || '');
+                                  }}
+                                  title="Edit action"
+                                  className="p-1 text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => dispatch({ type: 'delete_action', actionId: a.id })}
+                                  title="Delete action"
+                                  className="p-1 text-[var(--text-muted)] hover:text-rose-500 cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            )}
                           </div>
                         );
-                      }
-                      return (
-                        <div
-                          key={a.id}
-                          className="group/act py-2.5 flex items-center justify-between gap-3"
-                        >
-                          <button
-                            type="button"
-                            disabled={isClosed}
-                            onClick={() => {
-                              setEditingActionId(a.id);
-                              setEditingActionTitle(a.title);
-                              setEditingActionOwner(a.ownerName || '');
-                            }}
-                            title="Click to edit action"
-                            className="min-w-0 text-left flex-1 cursor-pointer"
-                          >
-                            <div className="text-sm font-medium group-hover/act:text-blue-600 dark:group-hover/act:text-blue-400">
-                              {a.title}
-                            </div>
-                            <div className="text-xs text-[var(--text-muted)]">
-                              {a.ownerName || 'Unassigned'}
-                            </div>
-                          </button>
-                          {!isClosed && (
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingActionId(a.id);
-                                  setEditingActionTitle(a.title);
-                                  setEditingActionOwner(a.ownerName || '');
-                                }}
-                                title="Edit action"
-                                className="p-1 text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
-                              >
-                                <Edit3 className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => dispatch({ type: 'delete_action', actionId: a.id })}
-                                title="Delete action"
-                                className="p-1 text-[var(--text-muted)] hover:text-rose-500 cursor-pointer"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
+                      })}
+                    </div>
+                  )}
+
+                  {/* Compact inline add for any final action */}
+                  {!isClosed && (
+                    <form
+                      onSubmit={handleCreateAction}
+                      className="pt-3 border-t border-[var(--border)] flex flex-col sm:flex-row gap-2"
+                    >
+                      <input
+                        type="text"
+                        required
+                        value={actionTitle}
+                        onChange={(e) => setActionTitle(e.target.value)}
+                        placeholder="Add a final action item..."
+                        className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                      <input
+                        type="text"
+                        value={actionOwnerName}
+                        onChange={(e) => setActionOwnerName(e.target.value)}
+                        placeholder="Owner (optional)"
+                        className="sm:w-40 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                      <button
+                        type="submit"
+                        className="inline-flex items-center justify-center gap-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 text-sm font-medium shrink-0 cursor-pointer"
+                      >
+                        <Plus className="w-4 h-4" />
+                        Add
+                      </button>
+                    </form>
+                  )}
+                </div>
+
+                {/* Facilitator close & export CTA */}
+                {isFacilitator && !isClosed && (
+                  <div className="rounded-xl border border-emerald-500/30 bg-emerald-50/50 dark:bg-emerald-950/20 p-4 flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <div className="text-sm font-semibold">Ready to wrap up?</div>
+                      <div className="text-xs text-[var(--text-muted)]">
+                        Closing locks the board for everyone and generates the downloadable Markdown
+                        summary.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleSetPhase('close')}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 text-sm font-medium cursor-pointer shrink-0"
+                    >
+                      <Check className="w-4 h-4" />
+                      Close retro &amp; export
+                    </button>
                   </div>
                 )}
               </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* CLOSE */}
         {phase === 'close' && board.summary && <CloseSummaryView summary={board.summary} />}

@@ -45,9 +45,9 @@ export const RETRO_PHASES: {
   },
   {
     id: 'actions',
-    label: 'Actions',
+    label: 'Actions & Review',
     shortLabel: 'Actions',
-    helper: 'Turn discussion outcomes into concrete action items with an optional owner.',
+    helper: 'Review the retro summary, finalize owners on agreed actions, and edit or add any last follow-ups before closing.',
   },
   {
     id: 'close',
