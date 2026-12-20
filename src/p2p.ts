@@ -1332,10 +1332,12 @@ export function useP2PRoom(
 
       ws.onclose = scheduleReconnect;
       ws.onerror = () => {
-        try {
-          ws.close();
-        } catch {
-          // ignore
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
         }
       };
     };
@@ -1427,7 +1429,22 @@ export function useP2PRoom(
       reconnectTimers.clear();
       for (const ws of socketsRef.current) {
         try {
-          ws.close();
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.close();
+          } else if (ws.readyState === WebSocket.CONNECTING) {
+            // Defer close until handshake finishes to avoid Chromium's
+            // "WebSocket is closed before the connection is established" console error
+            ws.onopen = () => {
+              try {
+                ws.close();
+              } catch {
+                // ignore
+              }
+            };
+          }
         } catch {
           // ignore
         }
