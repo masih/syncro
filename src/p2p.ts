@@ -1073,7 +1073,9 @@ export function useP2PRoom(
           );
           if (!sigOk) return;
 
-          if (snap.seq >= facSeqSeenRef.current || !crdtRef.current.hasMeta()) {
+          // Facilitator is the sole authority for facState and never overwrites it from peer replies;
+          // Participants only apply strictly newer snapshots so stale peer caches never revert phases.
+          if (!isHost && (snap.seq > facSeqSeenRef.current || !crdtRef.current.hasMeta())) {
             facSeqSeenRef.current = Math.max(facSeqSeenRef.current, snap.seq);
             signedFacSnapshotRef.current = snap;
             crdtRef.current.setVerifiedFacilitatorState(snap.state);
@@ -1098,8 +1100,9 @@ export function useP2PRoom(
 
         // ML-DSA-65 PQ-signed Facilitator state snapshot broadcast (authoritative sync & close delivery)
         if (env.dir === 'fac_state_sync' && env.from !== clientId) {
+          if (isHost) return;
           const snap = env.signedFacSnapshot;
-          if (!snap || snap.seq < facSeqSeenRef.current) return;
+          if (!snap || (snap.seq <= facSeqSeenRef.current && crdtRef.current.hasMeta())) return;
           const fpOk = await verifyPubKeyFingerprint(snap.publicKeyB64, facFingerprint);
           if (!fpOk) return;
           const sigOk = verifyFacilitatorCommand(
@@ -1117,7 +1120,7 @@ export function useP2PRoom(
 
         // ML-DSA-65 PQ-signed Facilitator control action (ONLY way to mutate phase/settings/status)
         if (env.dir === 'fac_control' && env.from !== clientId) {
-          if (env.seq <= facSeqSeenRef.current) return;
+          if (isHost || env.seq <= facSeqSeenRef.current) return;
           const fpOk = await verifyPubKeyFingerprint(env.publicKeyB64, facFingerprint);
           if (!fpOk) return;
           const sigOk = verifyFacilitatorCommand(
@@ -1373,6 +1376,7 @@ export function useP2PRoom(
                 peersRef.current.size + 1
               );
               facSeqOutRef.current = Math.max(facSeqOutRef.current + 1, Date.now());
+              facSeqSeenRef.current = facSeqOutRef.current;
               renderCrdtBoard();
               if (facId) {
                 const sig = signFacilitatorCommand(facId.secretKeyB64, {
@@ -1552,6 +1556,7 @@ export function useP2PRoom(
               peersRef.current.size + 1
             );
             facSeqOutRef.current = Math.max(facSeqOutRef.current + 1, Date.now());
+            facSeqSeenRef.current = facSeqOutRef.current;
             renderCrdtBoard();
             if (facId) {
               const seq = facSeqOutRef.current;
