@@ -27,11 +27,14 @@ import {
 import {
   commitVotes,
   decryptJson,
+  deriveGroupEpochKey,
   deriveOpaqueRelayTag,
   derivePqSessionKey,
   deriveRoomTransportKey,
   encryptJson,
+  generateEphemeralGroupKey,
   generateKemKeypair,
+  isValidRoomKey,
   kemDecapsulate,
   kemEncapsulate,
   sealCardText,
@@ -42,9 +45,28 @@ import {
   verifyVotesCommitment,
   type KemKeypair,
 } from './pqCrypto';
-import { CrdtRoomStore, getDefaultCrdtFlag } from './crdtRoom';
+import {
+  CrdtRoomStore,
+  getDefaultCrdtFlag,
+  type FacilitatorControlState,
+} from './crdtRoom';
 
 export { generateRoomKey } from './pqCrypto';
+
+const REPLAY_WINDOW_MS = 5 * 60_000;
+
+interface AuthenticatedFrame {
+  msgId: string;
+  ts: number;
+  env: WireEnvelope;
+}
+
+interface SignedFacSnapshot {
+  state: FacilitatorControlState;
+  seq: number;
+  publicKeyB64: string;
+  signatureB64: string;
+}
 
 type ClientToHostMessage =
   | { type: 'hello'; clientId: string; name: string }
@@ -62,9 +84,17 @@ type HostToClientMessage = { type: 'board_state'; board: RetroBoardState };
 type WireEnvelope =
   | { dir: 'c2h'; from: string; payload: ClientToHostMessage }
   | { dir: 'h2c'; to: string; payload: HostToClientMessage }
-  | { dir: 'kem_offer'; from: string; kemPubKeyB64: string }
+  | {
+      dir: 'kem_offer';
+      from: string;
+      kemPubKeyB64: string;
+      publicKeyB64: string;
+      signatureB64: string;
+    }
   | { dir: 'kem_accept'; from: string; to: string; kemCipherTextB64: string }
+  | { dir: 'group_key_grant'; to: string; epoch: number; groupKeyB64: string }
   | { dir: 'pq_box'; from: string; to: string; box: string }
+  | { dir: 'pq_group_box'; from: string; epoch: number; box: string }
   | {
       dir: 'presence';
       from: string;
@@ -74,7 +104,13 @@ type WireEnvelope =
       isWriting: boolean;
     }
   | { dir: 'crdt_sync_req'; from: string; stateVectorB64: string }
-  | { dir: 'crdt_sync_res'; from: string; to: string; updateB64: string }
+  | {
+      dir: 'crdt_sync_res';
+      from: string;
+      to: string;
+      updateB64: string;
+      signedFacSnapshot: SignedFacSnapshot;
+    }
   | { dir: 'crdt_update'; from: string; updateB64: string }
   | {
       dir: 'fac_control';
@@ -163,19 +199,23 @@ export function useP2PRoom(
   const socketsRef = useRef<Set<WebSocket>>(new Set());
   const roomTransportKeyRef = useRef<CryptoKey | null>(null);
   const relayTagRef = useRef<string>(roomId);
-  const nostrSecretKeyRef = useRef<Uint8Array>(generateSecretKey());
   const seenEventIdsRef = useRef<Set<string>>(new Set());
+  const seenMsgIdsRef = useRef<Set<string>>(new Set());
   const gotBoardRef = useRef(false);
 
-  // PQ ML-KEM-768 forward-secret session keys
+  // PQ ML-KEM-768 forward-secret session keys + ephemeral RAM-only PQ group epoch key
   const hostKemPairRef = useRef<KemKeypair | null>(null);
   const peerSessionKeysRef = useRef<Map<string, CryptoKey>>(new Map());
   const myHostSessionKeyRef = useRef<CryptoKey | null>(null);
   const kemHandshookWithRef = useRef<string | null>(null);
+  const groupKeyRawRef = useRef<string | null>(null);
+  const groupEpochRef = useRef<number>(1);
+  const groupCryptoKeysRef = useRef<Map<number, CryptoKey>>(new Map());
 
-  // PQ ML-DSA-65 Facilitator sequence counters
+  // PQ ML-DSA-65 Facilitator sequence counters + latest verified signed Facilitator state snapshot
   const facSeqOutRef = useRef(0);
   const facSeqSeenRef = useRef(0);
+  const signedFacSnapshotRef = useRef<SignedFacSnapshot | null>(null);
 
   // Commit-reveal local secrets
   const sealedCardsRef = useRef<Record<string, SealedCardSecret>>(loadSealedCardSecrets(roomId));
@@ -218,7 +258,29 @@ export function useP2PRoom(
     return list;
   }, [clientId, myColor, isHost]);
 
-  /** Overlay locally held plaintexts and blind votes onto a non-CRDT participant board snapshot. */
+  const signCurrentFacSnapshot = useCallback(
+    (state: FacilitatorControlState): SignedFacSnapshot | null => {
+      const facId = loadFacilitatorIdentity(roomId);
+      if (!facId) return null;
+      const seq = facSeqOutRef.current;
+      const sig = signFacilitatorCommand(facId.secretKeyB64, {
+        type: 'fac_state',
+        roomId,
+        seq,
+        state,
+      });
+      const snap: SignedFacSnapshot = {
+        state: structuredClone(state),
+        seq,
+        publicKeyB64: facId.publicKeyB64,
+        signatureB64: sig,
+      };
+      signedFacSnapshotRef.current = snap;
+      return snap;
+    },
+    [roomId]
+  );
+
   const applyLocalParticipantOverlay = useCallback(
     (incoming: RetroBoardState): RetroBoardState => {
       const showVotes =
@@ -263,22 +325,53 @@ export function useP2PRoom(
 
   const publishEnvelope = useCallback(
     async (env: WireEnvelope) => {
-      // Upgrade direct peer<->host envelopes to ML-KEM-768 forward-secret PQ session box when established
       let wireEnv: WireEnvelope = env;
+
+      // 1. Direct peer<->host envelopes upgrade to ML-KEM-768 forward-secret PQ session box
       if (env.dir === 'c2h' && myHostSessionKeyRef.current) {
-        const box = await encryptJson(myHostSessionKeyRef.current, env);
+        const box = await encryptJson(
+          myHostSessionKeyRef.current,
+          env,
+          `syncro-v3:${roomId}:pq_box:${clientId}:host`
+        );
         wireEnv = { dir: 'pq_box', from: clientId, to: 'host', box };
-      } else if (env.dir === 'h2c') {
+      } else if (env.dir === 'h2c' || env.dir === 'group_key_grant') {
         const peerKey = peerSessionKeysRef.current.get(env.to);
         if (peerKey) {
-          const box = await encryptJson(peerKey, env);
+          const box = await encryptJson(
+            peerKey,
+            env,
+            `syncro-v3:${roomId}:pq_box:host:${env.to}`
+          );
           wireEnv = { dir: 'pq_box', from: clientId, to: env.to, box };
+        }
+      } else if (
+        env.dir === 'crdt_update' ||
+        env.dir === 'crdt_sync_res' ||
+        env.dir === 'fac_control' ||
+        env.dir === 'broadcast_card_keys' ||
+        env.dir === 'broadcast_vote_proof' ||
+        env.dir === 'presence'
+      ) {
+        // 2. Room broadcasts upgrade to ephemeral PQ group epoch key (distributed over ML-KEM-768)
+        const epoch = groupEpochRef.current;
+        const gKey = groupCryptoKeysRef.current.get(epoch);
+        if (gKey) {
+          const box = await encryptJson(gKey, env, `syncro-v3:${roomId}:group:${epoch}`);
+          wireEnv = { dir: 'pq_group_box', from: clientId, epoch, box };
         }
       }
 
+      const frameObj: AuthenticatedFrame = {
+        msgId: newId('m_'),
+        ts: Date.now(),
+        env: wireEnv,
+      };
+      seenMsgIdsRef.current.add(frameObj.msgId);
+
       // Same-browser fast path
       try {
-        bcRef.current?.postMessage(wireEnv);
+        bcRef.current?.postMessage(frameObj);
       } catch {
         // ignore
       }
@@ -290,7 +383,9 @@ export function useP2PRoom(
       );
       if (openSockets.length === 0) return;
 
-      const content = await encryptJson(key, wireEnv);
+      const content = await encryptJson(key, frameObj, `syncro-v3:${roomId}:bootstrap`);
+      // Rotate throwaway Nostr secp256k1 key per event to prevent relay-level sender correlation
+      const ephemeralNostrKey = generateSecretKey();
       const ev = finalizeEvent(
         {
           kind: EPHEMERAL_KIND,
@@ -301,7 +396,7 @@ export function useP2PRoom(
           ],
           content,
         },
-        nostrSecretKeyRef.current
+        ephemeralNostrKey
       );
       seenEventIdsRef.current.add(ev.id);
       const frame = JSON.stringify(['EVENT', ev]);
@@ -313,7 +408,7 @@ export function useP2PRoom(
         }
       }
     },
-    [clientId]
+    [roomId, clientId]
   );
 
   const renderCrdtBoard = useCallback(() => {
@@ -325,6 +420,8 @@ export function useP2PRoom(
     saveCrdtState(roomId, store.encodeFullState());
     if (isHost) {
       saveHostedRoomData(roomId, JSON.stringify(snap));
+      const facState = store.getFacilitatorState();
+      if (facState) signCurrentFacSnapshot(facState);
     }
     const presence = getPresenceList();
     setBoard(
@@ -337,7 +434,7 @@ export function useP2PRoom(
         blindVoteStashRef.current?.votes
       )
     );
-  }, [roomId, isHost, clientId, getPresenceList, getLocalPlaintexts]);
+  }, [roomId, isHost, clientId, getPresenceList, getLocalPlaintexts, signCurrentFacSnapshot]);
 
   const broadcastFromHost = useCallback(() => {
     const room = roomRef.current;
@@ -365,6 +462,25 @@ export function useP2PRoom(
     }
   }, [roomId, clientId, getPresenceList, getLocalPlaintexts, publishEnvelope]);
 
+  const sendSignedKemOffer = useCallback(() => {
+    if (!isHost || !hostKemPairRef.current) return;
+    const facId = loadFacilitatorIdentity(roomId);
+    if (!facId) return;
+    const kemPubKeyB64 = hostKemPairRef.current.publicKeyB64;
+    const sig = signFacilitatorCommand(facId.secretKeyB64, {
+      type: 'kem_offer',
+      roomId,
+      kemPubKeyB64,
+    });
+    void publishEnvelope({
+      dir: 'kem_offer',
+      from: clientId,
+      kemPubKeyB64,
+      publicKeyB64: facId.publicKeyB64,
+      signatureB64: sig,
+    });
+  }, [isHost, roomId, clientId, publishEnvelope]);
+
   const processCardRevealKeys = useCallback(
     async (keys: { cardId: string; cardKeyB64: string }[]) => {
       if (crdtEnabled) {
@@ -383,7 +499,12 @@ export function useP2PRoom(
           );
           if (verifiedText !== null) {
             const updateB64 = store.applyAction(
-              { clientId: card.authorId, name: card.authorName, avatarColor: card.authorColor, role: 'participant' },
+              {
+                clientId: card.authorId,
+                name: card.authorName,
+                avatarColor: card.authorColor,
+                role: 'participant',
+              },
               {
                 type: 'reveal_card',
                 cardId: card.id,
@@ -413,7 +534,12 @@ export function useP2PRoom(
           if (verifiedText !== null) {
             const ok = applyRoomAction(
               room,
-              { clientId: card.authorId, name: card.authorName, avatarColor: card.authorColor, role: 'participant' },
+              {
+                clientId: card.authorId,
+                name: card.authorName,
+                avatarColor: card.authorColor,
+                role: 'participant',
+              },
               {
                 type: 'reveal_card',
                 cardId: card.id,
@@ -448,7 +574,12 @@ export function useP2PRoom(
           if (!valid) return;
         }
         const updateB64 = store.applyAction(
-          { clientId: voterClientId, name: 'Voter', avatarColor: pickColor(voterClientId), role: 'participant' },
+          {
+            clientId: voterClientId,
+            name: 'Voter',
+            avatarColor: pickColor(voterClientId),
+            role: 'participant',
+          },
           { type: 'reveal_votes', votes },
           peersRef.current.size + 1
         );
@@ -465,7 +596,12 @@ export function useP2PRoom(
         }
         const ok = applyRoomAction(
           room,
-          { clientId: voterClientId, name: 'Voter', avatarColor: pickColor(voterClientId), role: 'participant' },
+          {
+            clientId: voterClientId,
+            name: 'Voter',
+            avatarColor: pickColor(voterClientId),
+            role: 'participant',
+          },
           { type: 'reveal_votes', votes },
           peersRef.current.size + 1
         );
@@ -498,13 +634,7 @@ export function useP2PRoom(
         entry.clientId = msg.clientId || fromId;
         entry.name = (msg.name || '').trim() || 'Anonymous';
         entry.avatarColor = pickColor(entry.clientId);
-        if (hostKemPairRef.current) {
-          void publishEnvelope({
-            dir: 'kem_offer',
-            from: clientId,
-            kemPubKeyB64: hostKemPairRef.current.publicKeyB64,
-          });
-        }
+        sendSignedKemOffer();
         broadcastFromHost();
       } else if (msg.type === 'writing') {
         entry.isWriting = Boolean(msg.isWriting);
@@ -528,7 +658,7 @@ export function useP2PRoom(
         if (changed) broadcastFromHost();
       }
     },
-    [clientId, broadcastFromHost, publishEnvelope, processCardRevealKeys, processVoteRevealProof]
+    [broadcastFromHost, sendSignedKemOffer, processCardRevealKeys, processVoteRevealProof]
   );
 
   // Auto-release commit-reveal card keys when cardsRevealed becomes true
@@ -540,7 +670,6 @@ export function useP2PRoom(
     const myKeysToRelease: { cardId: string; cardKeyB64: string }[] = [];
     for (const c of board.cards) {
       if (c.isMine && sealedCardsRef.current[c.id]) {
-        // Release if still sealed on the underlying room/CRDT
         const rawRoom = crdtEnabled ? crdtRef.current?.toRetroRoom() : roomRef.current;
         const internal = rawRoom?.cards.find((ic) => ic.id === c.id);
         const needsRelease = rawRoom ? Boolean(internal?.sealed) : true;
@@ -650,12 +779,25 @@ export function useP2PRoom(
         payload: { type: 'hello', clientId, name: safeName },
       });
     }
-  }, [safeName, isHost, crdtEnabled, clientId, myColor, broadcastFromHost, renderCrdtBoard, publishEnvelope]);
+  }, [
+    safeName,
+    isHost,
+    crdtEnabled,
+    clientId,
+    myColor,
+    broadcastFromHost,
+    renderCrdtBoard,
+    publishEnvelope,
+  ]);
 
   // Main multi-relay PQ E2E WSS + optional CRDT + BroadcastChannel lifecycle
   useEffect(() => {
-    if (!roomKey) {
-      setError('Invalid invite link: missing encryption key.');
+    if (!isValidRoomKey(roomKey)) {
+      setError('Invalid invite link: missing or malformed 256-bit encryption key.');
+      return;
+    }
+    if (!isHost && !facFingerprint) {
+      setError('Invalid invite link: missing Facilitator ML-DSA-65 identity fingerprint.');
       return;
     }
 
@@ -671,6 +813,12 @@ export function useP2PRoom(
 
     if (isHost) {
       hostKemPairRef.current = generateKemKeypair();
+      const rawGroupKey = generateEphemeralGroupKey();
+      groupKeyRawRef.current = rawGroupKey;
+      groupEpochRef.current = 1;
+      void deriveGroupEpochKey(roomKey, rawGroupKey, roomId, 1).then((gk) => {
+        if (!closed) groupCryptoKeysRef.current.set(1, gk);
+      });
     }
 
     if (crdtEnabled) {
@@ -717,26 +865,67 @@ export function useP2PRoom(
         : null;
     bcRef.current = bc;
 
+    const acceptFrame = (frame: AuthenticatedFrame): boolean => {
+      if (!frame || typeof frame.msgId !== 'string' || typeof frame.ts !== 'number') return false;
+      if (Math.abs(Date.now() - frame.ts) > REPLAY_WINDOW_MS) return false;
+      if (seenMsgIdsRef.current.has(frame.msgId)) return false;
+      seenMsgIdsRef.current.add(frame.msgId);
+      if (seenMsgIdsRef.current.size > 4000) {
+        const first = seenMsgIdsRef.current.values().next().value;
+        if (first) seenMsgIdsRef.current.delete(first);
+      }
+      return true;
+    };
+
     const handleEnvelope = async (env: WireEnvelope) => {
       if (closed) return;
 
-      // Unwrap ML-KEM-768 forward-secret PQ session box
+      // 1. Unwrap ML-KEM-768 forward-secret per-peer PQ session box
       if (env.dir === 'pq_box') {
         if (isHost && env.to === 'host') {
           const peerKey = peerSessionKeysRef.current.get(env.from);
           if (!peerKey) return;
-          const inner = await decryptJson<WireEnvelope>(peerKey, env.box);
+          const inner = await decryptJson<WireEnvelope>(
+            peerKey,
+            env.box,
+            `syncro-v3:${roomId}:pq_box:${env.from}:host`
+          );
           if (inner) await handleEnvelope(inner);
         } else if (!isHost && env.to === clientId && myHostSessionKeyRef.current) {
-          const inner = await decryptJson<WireEnvelope>(myHostSessionKeyRef.current, env.box);
+          const inner = await decryptJson<WireEnvelope>(
+            myHostSessionKeyRef.current,
+            env.box,
+            `syncro-v3:${roomId}:pq_box:host:${clientId}`
+          );
           if (inner) await handleEnvelope(inner);
         }
         return;
       }
 
-      // ML-KEM-768 Post-Quantum Forward-Secret Handshake
+      // 2. Unwrap PQ forward-secret group epoch box (for CRDT & room broadcasts)
+      if (env.dir === 'pq_group_box') {
+        const gKey = groupCryptoKeysRef.current.get(env.epoch);
+        if (!gKey) return;
+        const inner = await decryptJson<WireEnvelope>(
+          gKey,
+          env.box,
+          `syncro-v3:${roomId}:group:${env.epoch}`
+        );
+        if (inner) await handleEnvelope(inner);
+        return;
+      }
+
+      // 3. ML-DSA-65-authenticated ML-KEM-768 handshake (prevents peer MITM!)
       if (env.dir === 'kem_offer' && !isHost && env.from !== clientId) {
         if (kemHandshookWithRef.current === env.kemPubKeyB64) return;
+        const fpOk = await verifyPubKeyFingerprint(env.publicKeyB64, facFingerprint);
+        if (!fpOk) return;
+        const sigOk = verifyFacilitatorCommand(
+          env.publicKeyB64,
+          { type: 'kem_offer', roomId, kemPubKeyB64: env.kemPubKeyB64 },
+          env.signatureB64
+        );
+        if (!sigOk) return;
         try {
           const { cipherTextB64, sharedSecret } = kemEncapsulate(env.kemPubKeyB64);
           const sessionKey = await derivePqSessionKey(roomKey, sharedSecret, roomId, clientId);
@@ -757,12 +946,54 @@ export function useP2PRoom(
 
       if (env.dir === 'kem_accept' && isHost && env.to === clientId && hostKemPairRef.current) {
         try {
-          const sharedSecret = kemDecapsulate(env.kemCipherTextB64, hostKemPairRef.current.secretKey);
+          const sharedSecret = kemDecapsulate(
+            env.kemCipherTextB64,
+            hostKemPairRef.current.secretKey
+          );
           const sessionKey = await derivePqSessionKey(roomKey, sharedSecret, roomId, env.from);
           peerSessionKeysRef.current.set(env.from, sessionKey);
           setPqForwardSecret(true);
+
+          // Grant the RAM-only ephemeral PQ group epoch key inside this peer's ML-KEM-768 session box
+          if (groupKeyRawRef.current) {
+            void publishEnvelope({
+              dir: 'group_key_grant',
+              to: env.from,
+              epoch: groupEpochRef.current,
+              groupKeyB64: groupKeyRawRef.current,
+            });
+          }
+          // Send immediate CRDT sync if in CRDT mode
+          if (crdtEnabled && crdtRef.current?.hasMeta() && signedFacSnapshotRef.current) {
+            void publishEnvelope({
+              dir: 'crdt_sync_res',
+              from: clientId,
+              to: env.from,
+              updateB64: crdtRef.current.encodeFullState(),
+              signedFacSnapshot: signedFacSnapshotRef.current,
+            });
+          }
         } catch {
           // ignore malformed ciphertext
+        }
+        return;
+      }
+
+      // Receive RAM-only PQ group epoch key (delivered over authenticated ML-KEM-768 pq_box)
+      if (env.dir === 'group_key_grant' && !isHost && env.to === clientId) {
+        try {
+          const gk = await deriveGroupEpochKey(roomKey, env.groupKeyB64, roomId, env.epoch);
+          groupCryptoKeysRef.current.set(env.epoch, gk);
+          groupEpochRef.current = Math.max(groupEpochRef.current, env.epoch);
+          if (crdtEnabled && crdtRef.current) {
+            void publishEnvelope({
+              dir: 'crdt_sync_req',
+              from: clientId,
+              stateVectorB64: crdtRef.current.encodeStateVector(),
+            });
+          }
+        } catch {
+          // ignore invalid grant
         }
         return;
       }
@@ -786,27 +1017,39 @@ export function useP2PRoom(
       // CRDT mode envelopes
       if (crdtEnabled && crdtRef.current) {
         if (env.dir === 'crdt_sync_req' && env.from !== clientId) {
-          if (crdtRef.current.hasMeta()) {
+          if (isHost) sendSignedKemOffer();
+          if (crdtRef.current.hasMeta() && signedFacSnapshotRef.current) {
             const diff = crdtRef.current.encodeDiffFrom(env.stateVectorB64);
             void publishEnvelope({
               dir: 'crdt_sync_res',
               from: clientId,
               to: env.from,
               updateB64: diff,
+              signedFacSnapshot: signedFacSnapshotRef.current,
             });
-            if (isHost && hostKemPairRef.current) {
-              void publishEnvelope({
-                dir: 'kem_offer',
-                from: clientId,
-                kemPubKeyB64: hostKemPairRef.current.publicKeyB64,
-              });
-            }
           }
           return;
         }
 
         if (env.dir === 'crdt_sync_res' && env.to === clientId) {
-          if (crdtRef.current.applyRemoteUpdate(env.updateB64) && crdtRef.current.hasMeta()) {
+          const snap = env.signedFacSnapshot;
+          if (!snap) return;
+          const fpOk = await verifyPubKeyFingerprint(snap.publicKeyB64, facFingerprint);
+          if (!fpOk) return;
+          const sigOk = verifyFacilitatorCommand(
+            snap.publicKeyB64,
+            { type: 'fac_state', roomId, seq: snap.seq, state: snap.state },
+            snap.signatureB64
+          );
+          if (!sigOk) return;
+
+          if (snap.seq >= facSeqSeenRef.current || !crdtRef.current.hasMeta()) {
+            facSeqSeenRef.current = Math.max(facSeqSeenRef.current, snap.seq);
+            signedFacSnapshotRef.current = snap;
+            crdtRef.current.setVerifiedFacilitatorState(snap.state);
+          }
+          crdtRef.current.applyRemoteUpdate(env.updateB64);
+          if (crdtRef.current.hasMeta()) {
             setConnected(true);
             setError(null);
             renderCrdtBoard();
@@ -823,7 +1066,7 @@ export function useP2PRoom(
           return;
         }
 
-        // ML-DSA-65 PQ-signed Facilitator control action
+        // ML-DSA-65 PQ-signed Facilitator control action (ONLY way to mutate phase/settings/status)
         if (env.dir === 'fac_control' && env.from !== clientId) {
           if (env.seq <= facSeqSeenRef.current) return;
           const fpOk = await verifyPubKeyFingerprint(env.publicKeyB64, facFingerprint);
@@ -836,7 +1079,12 @@ export function useP2PRoom(
           if (!sigOk) return;
           facSeqSeenRef.current = env.seq;
           crdtRef.current.applyAction(
-            { clientId: env.from, name: 'Facilitator', avatarColor: pickColor(env.from), role: 'facilitator' },
+            {
+              clientId: env.from,
+              name: 'Facilitator',
+              avatarColor: pickColor(env.from),
+              role: 'facilitator',
+            },
             env.action,
             peersRef.current.size + 1
           );
@@ -872,8 +1120,8 @@ export function useP2PRoom(
     };
 
     if (bc) {
-      bc.onmessage = (ev: MessageEvent<WireEnvelope>) => {
-        if (ev.data && typeof ev.data === 'object') void handleEnvelope(ev.data);
+      bc.onmessage = (ev: MessageEvent<AuthenticatedFrame>) => {
+        if (ev.data && acceptFrame(ev.data)) void handleEnvelope(ev.data.env);
       };
     }
 
@@ -912,25 +1160,15 @@ export function useP2PRoom(
           from: clientId,
           stateVectorB64: crdtRef.current.encodeStateVector(),
         });
-        if (isHost && hostKemPairRef.current) {
-          void publishEnvelope({
-            dir: 'kem_offer',
-            from: clientId,
-            kemPubKeyB64: hostKemPairRef.current.publicKeyB64,
-          });
-        }
+        if (isHost) sendSignedKemOffer();
       } else if (!isHost) {
         void publishEnvelope({
           dir: 'c2h',
           from: clientId,
           payload: { type: 'hello', clientId, name: myNameRef.current },
         });
-      } else if (hostKemPairRef.current) {
-        void publishEnvelope({
-          dir: 'kem_offer',
-          from: clientId,
-          kemPubKeyB64: hostKemPairRef.current.publicKeyB64,
-        });
+      } else {
+        sendSignedKemOffer();
       }
     };
 
@@ -977,8 +1215,14 @@ export function useP2PRoom(
 
           const key = roomTransportKeyRef.current;
           if (!key) return;
-          const env = await decryptJson<WireEnvelope>(key, ev.content);
-          if (env) await handleEnvelope(env);
+          const frameObj = await decryptJson<AuthenticatedFrame>(
+            key,
+            ev.content,
+            `syncro-v3:${roomId}:bootstrap`
+          );
+          if (frameObj && acceptFrame(frameObj)) {
+            await handleEnvelope(frameObj.env);
+          }
         } catch {
           // ignore malformed frames
         }
@@ -1059,9 +1303,9 @@ export function useP2PRoom(
                 timerAct,
                 peersRef.current.size + 1
               );
+              facSeqOutRef.current += 1;
               renderCrdtBoard();
               if (facId) {
-                facSeqOutRef.current += 1;
                 const sig = signFacilitatorCommand(facId.secretKeyB64, {
                   roomId,
                   seq: facSeqOutRef.current,
@@ -1125,6 +1369,7 @@ export function useP2PRoom(
     applyLocalParticipantOverlay,
     broadcastFromHost,
     renderCrdtBoard,
+    sendSignedKemOffer,
     handleIncomingClientMsg,
     processCardRevealKeys,
     processVoteRevealProof,
@@ -1190,8 +1435,9 @@ export function useP2PRoom(
             sealed: { ciphertext: sealed.ciphertext, commitment: sealed.commitment },
           };
         } else if (action.type === 'vote' && isBlindVote && currentBoard) {
-          // Commit-reveal sealing for blind Votes before Reveal
-          const existing = blindVoteStashRef.current?.votes ? [...blindVoteStashRef.current.votes] : [];
+          const existing = blindVoteStashRef.current?.votes
+            ? [...blindVoteStashRef.current.votes]
+            : [];
           if (action.delta > 0) {
             if (existing.length >= currentBoard.settings.votesPerUser) return;
             existing.push({ targetType: action.targetType, targetId: action.targetId });
@@ -1218,7 +1464,6 @@ export function useP2PRoom(
             count: committed.count,
           };
 
-          // Immediate optimistic local overlay for non-CRDT participant
           if (!crdtEnabled && !isHost && lastRemoteBoardRef.current) {
             setBoard(applyLocalParticipantOverlay(lastRemoteBoardRef.current));
           }
@@ -1237,9 +1482,9 @@ export function useP2PRoom(
               preparedAction,
               peersRef.current.size + 1
             );
+            facSeqOutRef.current += 1;
             renderCrdtBoard();
             if (facId) {
-              facSeqOutRef.current += 1;
               const sig = signFacilitatorCommand(facId.secretKeyB64, {
                 roomId,
                 seq: facSeqOutRef.current,

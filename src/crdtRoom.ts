@@ -1,7 +1,17 @@
 import * as Y from 'yjs';
-import type { ActionItem, Column, Comment, MoodRating, RetroPhase, RetroSettings, RetroSummary, TimerState } from '../shared/types';
+import type {
+  ActionItem,
+  Column,
+  Comment,
+  MoodRating,
+  RetroPhase,
+  RetroSettings,
+  RetroSummary,
+  TimerState,
+} from '../shared/types';
 import {
   applyRoomAction,
+  isFacilitatorOnlyAction,
   type Actor,
   type InternalCard,
   type InternalGroup,
@@ -33,14 +43,38 @@ export function getDefaultCrdtFlag(): boolean {
   return true;
 }
 
+export interface FacilitatorControlState {
+  id: string;
+  title: string;
+  date: string;
+  templateName: string;
+  phase: RetroPhase;
+  status: 'active' | 'closed';
+  settings: RetroSettings;
+  focusedItemId: string | null;
+  focusedItemType: 'card' | 'group' | null;
+  timer: TimerState;
+  summary: RetroSummary | null;
+  columns: Column[];
+}
+
+export interface SignedControlRecord {
+  seq: number;
+  action: RoomAction;
+  publicKeyB64: string;
+  signatureB64: string;
+}
+
 /**
- * Yjs-backed CRDT room store.
- * Every entity collection is stored in a keyed Y.Map so concurrent edits from multiple
- * participants merge deterministically without needing the Facilitator tab online.
+ * Hardened Yjs-backed CRDT room store.
+ * - Peer-writable collections (cards, groups, votes, comments, actions, moods) live in Y.Doc.
+ * - Facilitator-controlled authority state (phase, status, settings, focus, timer, summary) is
+ *   isolated outside Y.Doc and can ONLY be initialized/mutated by ML-DSA-65-verified commands,
+ *   preventing any peer from forging phase/reveal/close transitions via raw Yjs updates.
  */
 export class CrdtRoomStore {
   readonly doc: Y.Doc;
-  private readonly meta: Y.Map<unknown>;
+  private facState: FacilitatorControlState | null = null;
   private readonly cards: Y.Map<InternalCard>;
   private readonly groups: Y.Map<InternalGroup>;
   private readonly votes: Y.Map<InternalVote>;
@@ -51,7 +85,6 @@ export class CrdtRoomStore {
 
   constructor() {
     this.doc = new Y.Doc();
-    this.meta = this.doc.getMap('meta');
     this.cards = this.doc.getMap<InternalCard>('cards');
     this.groups = this.doc.getMap<InternalGroup>('groups');
     this.votes = this.doc.getMap<InternalVote>('votes');
@@ -62,24 +95,35 @@ export class CrdtRoomStore {
   }
 
   hasMeta(): boolean {
-    return typeof this.meta.get('id') === 'string';
+    return this.facState !== null;
+  }
+
+  getFacilitatorState(): FacilitatorControlState | null {
+    return this.facState ? structuredClone(this.facState) : null;
+  }
+
+  /** Set Facilitator-controlled state ONLY from an ML-DSA-65-verified snapshot or local Host init. */
+  setVerifiedFacilitatorState(state: FacilitatorControlState): void {
+    this.facState = structuredClone(state);
   }
 
   initFromRoom(room: RetroRoom): void {
-    this.doc.transact(() => {
-      this.meta.set('id', room.id);
-      this.meta.set('title', room.title);
-      this.meta.set('date', room.date);
-      this.meta.set('templateName', room.templateName);
-      this.meta.set('phase', room.phase);
-      this.meta.set('status', room.status);
-      this.meta.set('settings', room.settings);
-      this.meta.set('focusedItemId', room.focusedItemId);
-      this.meta.set('focusedItemType', room.focusedItemType);
-      this.meta.set('timer', room.timer);
-      this.meta.set('summary', room.summary);
-      this.meta.set('columns', room.columns);
+    this.facState = {
+      id: room.id,
+      title: room.title,
+      date: room.date,
+      templateName: room.templateName,
+      phase: room.phase,
+      status: room.status,
+      settings: structuredClone(room.settings),
+      focusedItemId: room.focusedItemId,
+      focusedItemType: room.focusedItemType,
+      timer: structuredClone(room.timer),
+      summary: structuredClone(room.summary),
+      columns: structuredClone(room.columns),
+    };
 
+    this.doc.transact(() => {
       for (const c of room.cards) this.cards.set(c.id, c);
       for (const g of room.groups) this.groups.set(g.id, g);
       for (const v of room.votes) this.votes.set(v.id, v);
@@ -93,8 +137,7 @@ export class CrdtRoomStore {
   }
 
   toRetroRoom(): RetroRoom | null {
-    const id = this.meta.get('id');
-    if (typeof id !== 'string') return null;
+    if (!this.facState) return null;
 
     const cardsList: InternalCard[] = [];
     this.cards.forEach((v) => {
@@ -135,18 +178,7 @@ export class CrdtRoomStore {
     });
 
     return {
-      id,
-      title: String(this.meta.get('title') || ''),
-      date: String(this.meta.get('date') || ''),
-      templateName: String(this.meta.get('templateName') || ''),
-      phase: (this.meta.get('phase') as RetroPhase) || 'write',
-      status: (this.meta.get('status') as 'active' | 'closed') || 'active',
-      settings: structuredClone(this.meta.get('settings') as RetroSettings),
-      focusedItemId: (this.meta.get('focusedItemId') as string | null) ?? null,
-      focusedItemType: (this.meta.get('focusedItemType') as 'card' | 'group' | null) ?? null,
-      timer: structuredClone(this.meta.get('timer') as TimerState),
-      summary: structuredClone((this.meta.get('summary') as RetroSummary | null) ?? null),
-      columns: structuredClone((this.meta.get('columns') as Column[]) || []),
+      ...structuredClone(this.facState),
       groups: groupsList,
       cards: cardsList,
       votes: votesList,
@@ -158,15 +190,30 @@ export class CrdtRoomStore {
   }
 
   /**
-   * Apply a RoomAction to the CRDT doc and return the incremental Yjs binary update (base64url)
-   * if any state changed.
+   * Apply a RoomAction to the store and return any incremental Yjs binary update (base64url).
+   * Facilitator-only actions update the isolated `facState` (caller must verify ML-DSA-65 first).
    */
   applyAction(actor: Actor, action: RoomAction, participantCount: number): string | null {
     const before = this.toRetroRoom();
-    if (!before) return null;
+    if (!before || !this.facState) return null;
+    if (isFacilitatorOnlyAction(action) && actor.role !== 'facilitator') return null;
+
     const next = structuredClone(before);
     const changed = applyRoomAction(next, actor, action, participantCount);
     if (!changed) return null;
+
+    if (actor.role === 'facilitator') {
+      this.facState = {
+        ...this.facState,
+        phase: next.phase,
+        status: next.status,
+        settings: structuredClone(next.settings),
+        focusedItemId: next.focusedItemId,
+        focusedItemType: next.focusedItemType,
+        timer: structuredClone(next.timer),
+        summary: structuredClone(next.summary),
+      };
+    }
 
     let capturedUpdate: Uint8Array | null = null;
     const onUpdate = (u: Uint8Array) => {
@@ -175,24 +222,6 @@ export class CrdtRoomStore {
     this.doc.on('update', onUpdate);
     try {
       this.doc.transact(() => {
-        if (next.phase !== before.phase) this.meta.set('phase', next.phase);
-        if (next.status !== before.status) this.meta.set('status', next.status);
-        if (JSON.stringify(next.settings) !== JSON.stringify(before.settings)) {
-          this.meta.set('settings', next.settings);
-        }
-        if (next.focusedItemId !== before.focusedItemId) {
-          this.meta.set('focusedItemId', next.focusedItemId);
-        }
-        if (next.focusedItemType !== before.focusedItemType) {
-          this.meta.set('focusedItemType', next.focusedItemType);
-        }
-        if (JSON.stringify(next.timer) !== JSON.stringify(before.timer)) {
-          this.meta.set('timer', next.timer);
-        }
-        if (JSON.stringify(next.summary) !== JSON.stringify(before.summary)) {
-          this.meta.set('summary', next.summary);
-        }
-
         syncYMap(this.cards, before.cards, next.cards, (c) => c.id);
         syncYMap(this.groups, before.groups, next.groups, (g) => g.id);
         syncYMap(this.votes, before.votes, next.votes, (v) => v.id);

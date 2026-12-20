@@ -1,6 +1,8 @@
 import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 
+const PADDING_BUCKET = 256;
+
 export function bytesToBase64Url(bytes: Uint8Array): string {
   let bin = '';
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
@@ -28,6 +30,22 @@ export function generateRoomKey(): string {
   const raw = new Uint8Array(32);
   crypto.getRandomValues(raw);
   return bytesToBase64Url(raw);
+}
+
+export function generateEphemeralGroupKey(): string {
+  const raw = new Uint8Array(32);
+  crypto.getRandomValues(raw);
+  return bytesToBase64Url(raw);
+}
+
+/** Fail-closed check: room keys must decode to exactly 32 bytes (256-bit PQ symmetric strength). */
+export function isValidRoomKey(keyB64: string): boolean {
+  if (!keyB64) return false;
+  try {
+    return base64UrlToBytes(keyB64).length === 32;
+  } catch {
+    return false;
+  }
 }
 
 async function sha256Bytes(data: Uint8Array): Promise<Uint8Array> {
@@ -62,17 +80,19 @@ async function hkdfAes256Key(
   );
 }
 
-/** Derive the room-level AES-256-GCM transport key from the 256-bit room secret. */
+/** Derive the room-level AES-256-GCM bootstrap transport key from the 256-bit room secret. */
 export async function deriveRoomTransportKey(roomKeyB64: string, roomId: string): Promise<CryptoKey> {
   const raw = base64UrlToBytes(roomKeyB64);
-  return hkdfAes256Key(raw, `syncro-v2:${roomId}`, 'room-transport-aes256gcm');
+  if (raw.length !== 32) throw new Error('Invalid room key length (expected 32 bytes)');
+  return hkdfAes256Key(raw, `syncro-v3:${roomId}`, 'room-bootstrap-aes256gcm');
 }
 
 /** Derive an opaque relay routing tag so public relays never observe the plaintext roomId. */
 export async function deriveOpaqueRelayTag(roomKeyB64: string, roomId: string): Promise<string> {
   const enc = new TextEncoder();
   const roomKeyBytes = base64UrlToBytes(roomKeyB64);
-  const idBytes = enc.encode(`syncro-relay-tag-v2:${roomId}`);
+  if (roomKeyBytes.length !== 32) throw new Error('Invalid room key length (expected 32 bytes)');
+  const idBytes = enc.encode(`syncro-relay-tag-v3:${roomId}`);
   const combined = new Uint8Array(roomKeyBytes.length + idBytes.length);
   combined.set(roomKeyBytes, 0);
   combined.set(idBytes, roomKeyBytes.length);
@@ -91,28 +111,95 @@ export async function derivePqSessionKey(
   const ikm = new Uint8Array(roomKeyBytes.length + mlkemSharedSecret.length);
   ikm.set(roomKeyBytes, 0);
   ikm.set(mlkemSharedSecret, roomKeyBytes.length);
-  return hkdfAes256Key(ikm, `syncro-pq-v2:${roomId}`, `mlkem768-session:${peerClientId}`);
+  return hkdfAes256Key(ikm, `syncro-pq-v3:${roomId}`, `mlkem768-session:${peerClientId}`);
 }
 
-export async function encryptJson(key: CryptoKey, value: unknown): Promise<string> {
+/**
+ * Derive a forward-secret AES-256-GCM group broadcast key combining roomKey + ephemeral RAM-only
+ * groupEpochKey (distributed exclusively over ML-DSA-65-authenticated ML-KEM-768 channels).
+ */
+export async function deriveGroupEpochKey(
+  roomKeyB64: string,
+  groupKeyB64: string,
+  roomId: string,
+  epoch: number
+): Promise<CryptoKey> {
+  const roomKeyBytes = base64UrlToBytes(roomKeyB64);
+  const groupBytes = base64UrlToBytes(groupKeyB64);
+  if (roomKeyBytes.length !== 32 || groupBytes.length !== 32) {
+    throw new Error('Invalid group key material');
+  }
+  const ikm = new Uint8Array(roomKeyBytes.length + groupBytes.length);
+  ikm.set(roomKeyBytes, 0);
+  ikm.set(groupBytes, roomKeyBytes.length);
+  return hkdfAes256Key(ikm, `syncro-group-v3:${roomId}`, `pq-group-epoch:${epoch}`);
+}
+
+/** Pad UTF-8 plaintext to fixed 256-byte buckets to hide payload length side channels. */
+function padPlaintext(plain: Uint8Array): Uint8Array {
+  const totalUnpadded = 4 + plain.length;
+  const paddedLen = Math.ceil(totalUnpadded / PADDING_BUCKET) * PADDING_BUCKET;
+  const out = new Uint8Array(paddedLen);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, plain.length, false);
+  out.set(plain, 4);
+  if (paddedLen > totalUnpadded) {
+    crypto.getRandomValues(out.subarray(totalUnpadded));
+  }
+  return out;
+}
+
+function unpadPlaintext(padded: Uint8Array): Uint8Array | null {
+  if (padded.length < 4) return null;
+  const view = new DataView(padded.buffer, padded.byteOffset, padded.byteLength);
+  const len = view.getUint32(0, false);
+  if (len > padded.length - 4) return null;
+  return padded.subarray(4, 4 + len);
+}
+
+/**
+ * Encrypt JSON with AES-256-GCM, 256-byte traffic padding, and Additional Authenticated Data (AAD)
+ * binding the ciphertext to its room and purpose.
+ */
+export async function encryptJson(
+  key: CryptoKey,
+  value: unknown,
+  aadStr = 'syncro-v3'
+): Promise<string> {
   const iv = new Uint8Array(12);
   crypto.getRandomValues(iv);
-  const plain = new TextEncoder().encode(JSON.stringify(value));
-  const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain);
+  const plain = padPlaintext(new TextEncoder().encode(JSON.stringify(value)));
+  const additionalData = new TextEncoder().encode(aadStr);
+  const cipher = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: additionalData as unknown as BufferSource },
+    key,
+    plain as unknown as BufferSource
+  );
   const combined = new Uint8Array(iv.length + cipher.byteLength);
   combined.set(iv, 0);
   combined.set(new Uint8Array(cipher), iv.length);
   return bytesToBase64Url(combined);
 }
 
-export async function decryptJson<T>(key: CryptoKey, ciphertextB64: string): Promise<T | null> {
+export async function decryptJson<T>(
+  key: CryptoKey,
+  ciphertextB64: string,
+  aadStr = 'syncro-v3'
+): Promise<T | null> {
   try {
     const combined = base64UrlToBytes(ciphertextB64);
     if (combined.length < 13) return null;
     const iv = combined.slice(0, 12);
     const data = combined.slice(12);
-    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
-    return JSON.parse(new TextDecoder().decode(plain)) as T;
+    const additionalData = new TextEncoder().encode(aadStr);
+    const padded = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv, additionalData: additionalData as unknown as BufferSource },
+      key,
+      data
+    );
+    const unpadded = unpadPlaintext(new Uint8Array(padded));
+    if (!unpadded) return null;
+    return JSON.parse(new TextDecoder().decode(unpadded)) as T;
   } catch {
     return null;
   }
@@ -158,21 +245,22 @@ export async function generateFacilitatorIdentity(): Promise<FacilitatorIdentity
   return {
     publicKeyB64: bytesToBase64Url(publicKey),
     secretKeyB64: bytesToBase64Url(secretKey),
-    fingerprint: bytesToBase64Url(fpHash.slice(0, 12)),
+    fingerprint: bytesToBase64Url(fpHash.slice(0, 16)),
   };
 }
 
+/** Fail-closed verification: rejects missing, malformed, or mismatched Facilitator fingerprints. */
 export async function verifyPubKeyFingerprint(
   publicKeyB64: string,
   expectedFingerprint: string
 ): Promise<boolean> {
-  if (!expectedFingerprint) return true;
+  if (!publicKeyB64 || !expectedFingerprint) return false;
   try {
     const pk = base64UrlToBytes(publicKeyB64);
-    const fpHash = await sha256Bytes(pk);
-    const actual = fpHash.slice(0, 12);
     const expected = base64UrlToBytes(expectedFingerprint);
-    return constantTimeEqual(actual, expected);
+    if (expected.length < 12 || expected.length > 32) return false;
+    const fpHash = await sha256Bytes(pk);
+    return constantTimeEqual(fpHash.slice(0, expected.length), expected);
   } catch {
     return false;
   }
@@ -210,8 +298,8 @@ export interface SealedCardResult {
 
 /**
  * Seal a card's plaintext locally before Write reveal:
- * - Encrypts { text, salt } with a fresh 256-bit AES-GCM key held only by the author
- * - Produces a binding SHA-256 commitment over (salt || text) so the author cannot swap text on reveal
+ * - Produces a binding SHA-256 commitment over (salt || text)
+ * - Encrypts { text, salt } with a fresh 256-bit AES-GCM key bound to the commitment via AAD
  */
 export async function sealCardText(plainText: string): Promise<SealedCardResult> {
   const cardKeyRaw = new Uint8Array(32);
@@ -231,7 +319,11 @@ export async function sealCardText(plainText: string): Promise<SealedCardResult>
     false,
     ['encrypt']
   );
-  const ciphertext = await encryptJson(aesKey, { text: plainText, salt: saltB64 });
+  const ciphertext = await encryptJson(
+    aesKey,
+    { text: plainText, salt: saltB64 },
+    `syncro-card-seal-v2:${commitment}`
+  );
 
   return {
     ciphertext,
@@ -242,7 +334,7 @@ export async function sealCardText(plainText: string): Promise<SealedCardResult>
 
 /**
  * Decrypt and verify a sealed card using the author's released cardKey.
- * Returns the verified plaintext, or null if decryption or SHA-256 commitment check fails.
+ * Returns verified plaintext, or null if AAD, AES-GCM tag, or SHA-256 commitment fails.
  */
 export async function unsealCardText(
   ciphertext: string,
@@ -251,6 +343,7 @@ export async function unsealCardText(
 ): Promise<string | null> {
   try {
     const keyRaw = base64UrlToBytes(cardKeyB64);
+    if (keyRaw.length !== 32) return null;
     const aesKey = await crypto.subtle.importKey(
       'raw',
       keyRaw as unknown as BufferSource,
@@ -258,7 +351,11 @@ export async function unsealCardText(
       false,
       ['decrypt']
     );
-    const payload = await decryptJson<{ text: string; salt: string }>(aesKey, ciphertext);
+    const payload = await decryptJson<{ text: string; salt: string }>(
+      aesKey,
+      ciphertext,
+      `syncro-card-seal-v2:${expectedCommitment}`
+    );
     if (!payload || typeof payload.text !== 'string' || typeof payload.salt !== 'string') {
       return null;
     }
