@@ -133,6 +133,7 @@ export interface RetroSettings {
   includeCheckin: boolean;
   cardsRevealed: boolean;
   votesRevealed: boolean;
+  crdtEnabled?: boolean;
 }
 
 export interface TimerState {

@@ -4,27 +4,99 @@ import type { PresenceUser, RetroBoardState } from '../shared/types';
 import {
   applyRoomAction,
   buildBoardState,
+  isFacilitatorOnlyAction,
+  newId,
   pickColor,
   type RetroRoom,
   type RoomAction,
 } from './roomEngine';
-import { getClientId, loadHostedRoomData, saveHostedRoomData } from './storage';
+import {
+  getClientId,
+  loadBlindVoteStash,
+  loadCrdtState,
+  loadFacilitatorIdentity,
+  loadHostedRoomData,
+  loadSealedCardSecrets,
+  saveBlindVoteStash,
+  saveCrdtState,
+  saveHostedRoomData,
+  saveSealedCardSecrets,
+  type BlindVoteStash,
+  type SealedCardSecret,
+} from './storage';
+import {
+  commitVotes,
+  decryptJson,
+  deriveOpaqueRelayTag,
+  derivePqSessionKey,
+  deriveRoomTransportKey,
+  encryptJson,
+  generateKemKeypair,
+  kemDecapsulate,
+  kemEncapsulate,
+  sealCardText,
+  signFacilitatorCommand,
+  unsealCardText,
+  verifyFacilitatorCommand,
+  verifyPubKeyFingerprint,
+  verifyVotesCommitment,
+  type KemKeypair,
+} from './pqCrypto';
+import { CrdtRoomStore, getDefaultCrdtFlag } from './crdtRoom';
+
+export { generateRoomKey } from './pqCrypto';
 
 type ClientToHostMessage =
   | { type: 'hello'; clientId: string; name: string }
   | { type: 'action'; action: RoomAction }
-  | { type: 'writing'; isWriting: boolean };
+  | { type: 'writing'; isWriting: boolean }
+  | { type: 'card_reveal_keys'; keys: { cardId: string; cardKeyB64: string }[] }
+  | {
+      type: 'vote_reveal_proof';
+      votes: { targetType: 'card' | 'group'; targetId: string }[];
+      saltB64: string;
+    };
 
 type HostToClientMessage = { type: 'board_state'; board: RetroBoardState };
 
 type WireEnvelope =
   | { dir: 'c2h'; from: string; payload: ClientToHostMessage }
-  | { dir: 'h2c'; to: string; payload: HostToClientMessage };
+  | { dir: 'h2c'; to: string; payload: HostToClientMessage }
+  | { dir: 'kem_offer'; from: string; kemPubKeyB64: string }
+  | { dir: 'kem_accept'; from: string; to: string; kemCipherTextB64: string }
+  | { dir: 'pq_box'; from: string; to: string; box: string }
+  | {
+      dir: 'presence';
+      from: string;
+      name: string;
+      avatarColor: string;
+      role: 'facilitator' | 'participant';
+      isWriting: boolean;
+    }
+  | { dir: 'crdt_sync_req'; from: string; stateVectorB64: string }
+  | { dir: 'crdt_sync_res'; from: string; to: string; updateB64: string }
+  | { dir: 'crdt_update'; from: string; updateB64: string }
+  | {
+      dir: 'fac_control';
+      from: string;
+      seq: number;
+      action: RoomAction;
+      publicKeyB64: string;
+      signatureB64: string;
+    }
+  | { dir: 'broadcast_card_keys'; from: string; keys: { cardId: string; cardKeyB64: string }[] }
+  | {
+      dir: 'broadcast_vote_proof';
+      from: string;
+      votes: { targetType: 'card' | 'group'; targetId: string }[];
+      saltB64: string;
+    };
 
 interface PeerEntry {
   clientId: string;
   name: string;
   avatarColor: string;
+  role: 'facilitator' | 'participant';
   isWriting: boolean;
   lastSeen: number;
 }
@@ -40,94 +112,97 @@ const RELAY_URLS = [
   'wss://offchain.pub',
 ];
 
-function bytesToBase64Url(bytes: Uint8Array): string {
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+export interface UseP2PRoomOptions {
+  crdtEnabled?: boolean;
+  facilitatorFingerprint?: string;
 }
 
-function base64UrlToBytes(b64: string): Uint8Array {
-  const padded = b64.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64.length + 3) % 4);
-  const bin = atob(padded);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-export function generateRoomKey(): string {
-  const raw = new Uint8Array(32);
-  crypto.getRandomValues(raw);
-  return bytesToBase64Url(raw);
-}
-
-async function importRoomKey(keyB64: string): Promise<CryptoKey> {
-  const raw = base64UrlToBytes(keyB64);
-  return crypto.subtle.importKey('raw', raw as unknown as BufferSource, { name: 'AES-GCM' }, false, [
-    'encrypt',
-    'decrypt',
-  ]);
-}
-
-async function encryptEnvelope(key: CryptoKey, env: WireEnvelope): Promise<string> {
-  const iv = new Uint8Array(12);
-  crypto.getRandomValues(iv);
-  const plain = new TextEncoder().encode(JSON.stringify(env));
-  const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain);
-  const combined = new Uint8Array(iv.length + cipher.byteLength);
-  combined.set(iv, 0);
-  combined.set(new Uint8Array(cipher), iv.length);
-  return bytesToBase64Url(combined);
-}
-
-async function decryptEnvelope(key: CryptoKey, ciphertextB64: string): Promise<WireEnvelope | null> {
-  try {
-    const combined = base64UrlToBytes(ciphertextB64);
-    if (combined.length < 13) return null;
-    const iv = combined.slice(0, 12);
-    const data = combined.slice(12);
-    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
-    return JSON.parse(new TextDecoder().decode(plain)) as WireEnvelope;
-  } catch {
-    return null;
-  }
-}
-
-export function useP2PRoom(roomId: string, roomKey: string, displayName: string) {
+export function useP2PRoom(
+  roomId: string,
+  roomKey: string,
+  displayName: string,
+  options?: UseP2PRoomOptions
+) {
   const clientId = getClientId();
   const safeName = displayName.trim() || 'Anonymous';
   const myColor = pickColor(clientId);
 
+  const isHost = loadHostedRoomData(roomId) !== null;
+  const hostRoomInitial = isHost
+    ? (() => {
+        try {
+          const raw = loadHostedRoomData(roomId);
+          return raw ? (JSON.parse(raw) as RetroRoom) : null;
+        } catch {
+          return null;
+        }
+      })()
+    : null;
+
+  const crdtEnabled = isHost
+    ? (hostRoomInitial?.settings.crdtEnabled ?? getDefaultCrdtFlag())
+    : (options?.crdtEnabled ?? getDefaultCrdtFlag());
+
+  const facFingerprint =
+    options?.facilitatorFingerprint || loadFacilitatorIdentity(roomId)?.fingerprint || '';
+
   const [board, setBoard] = useState<RetroBoardState | null>(null);
   const [connected, setConnected] = useState(false);
-  const [statusText, setStatusText] = useState('Connecting over encrypted WSS relays...');
+  const [pqForwardSecret, setPqForwardSecret] = useState(false);
+  const [statusText, setStatusText] = useState('Connecting over PQ-safe E2E WSS relays...');
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
 
-  const isHost = loadHostedRoomData(roomId) !== null;
-
+  // Shared refs
   const roomRef = useRef<RetroRoom | null>(null);
+  const crdtRef = useRef<CrdtRoomStore | null>(null);
   const peersRef = useRef<Map<string, PeerEntry>>(new Map());
-  const hostWritingRef = useRef(false);
-  const hostNameRef = useRef(safeName);
+  const myWritingRef = useRef(false);
+  const myNameRef = useRef(safeName);
   const bcRef = useRef<BroadcastChannel | null>(null);
   const socketsRef = useRef<Set<WebSocket>>(new Set());
-  const cryptoKeyRef = useRef<CryptoKey | null>(null);
-  const secretKeyRef = useRef<Uint8Array>(generateSecretKey());
+  const roomTransportKeyRef = useRef<CryptoKey | null>(null);
+  const relayTagRef = useRef<string>(roomId);
+  const nostrSecretKeyRef = useRef<Uint8Array>(generateSecretKey());
   const seenEventIdsRef = useRef<Set<string>>(new Set());
   const gotBoardRef = useRef(false);
+
+  // PQ ML-KEM-768 forward-secret session keys
+  const hostKemPairRef = useRef<KemKeypair | null>(null);
+  const peerSessionKeysRef = useRef<Map<string, CryptoKey>>(new Map());
+  const myHostSessionKeyRef = useRef<CryptoKey | null>(null);
+  const kemHandshookWithRef = useRef<string | null>(null);
+
+  // PQ ML-DSA-65 Facilitator sequence counters
+  const facSeqOutRef = useRef(0);
+  const facSeqSeenRef = useRef(0);
+
+  // Commit-reveal local secrets
+  const sealedCardsRef = useRef<Record<string, SealedCardSecret>>(loadSealedCardSecrets(roomId));
+  const blindVoteStashRef = useRef<BlindVoteStash | null>(loadBlindVoteStash(roomId));
+  const lastRemoteBoardRef = useRef<RetroBoardState | null>(null);
+
+  const getLocalPlaintexts = useCallback((): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const [id, s] of Object.entries(sealedCardsRef.current)) {
+      out[id] = s.plainText;
+    }
+    return out;
+  }, []);
 
   const getPresenceList = useCallback((): PresenceUser[] => {
     const now = Date.now();
     const list: PresenceUser[] = [
       {
         clientId,
-        name: hostNameRef.current,
+        name: myNameRef.current,
         avatarColor: myColor,
-        role: 'facilitator',
-        isWriting: hostWritingRef.current,
+        role: isHost ? 'facilitator' : 'participant',
+        isWriting: myWritingRef.current,
       },
     ];
     for (const [id, p] of peersRef.current.entries()) {
+      if (id === clientId) continue;
       if (now - p.lastSeen > 90_000) {
         peersRef.current.delete(id);
         continue;
@@ -136,41 +211,97 @@ export function useP2PRoom(roomId: string, roomKey: string, displayName: string)
         clientId: p.clientId,
         name: p.name,
         avatarColor: p.avatarColor,
-        role: 'participant',
+        role: p.role,
         isWriting: p.isWriting,
       });
     }
     return list;
-  }, [clientId, myColor]);
+  }, [clientId, myColor, isHost]);
+
+  /** Overlay locally held plaintexts and blind votes onto a non-CRDT participant board snapshot. */
+  const applyLocalParticipantOverlay = useCallback(
+    (incoming: RetroBoardState): RetroBoardState => {
+      const showVotes =
+        incoming.settings.votesRevealed ||
+        incoming.phase === 'discuss' ||
+        incoming.phase === 'actions' ||
+        incoming.phase === 'close';
+      const plaintexts = getLocalPlaintexts();
+      const stash = blindVoteStashRef.current;
+
+      const myVotesMap = new Map<string, number>();
+      let myVotesUsed = incoming.myVotesUsed;
+      if (!showVotes && stash && stash.votes.length > 0 && myVotesUsed === 0) {
+        for (const v of stash.votes) {
+          const k = `${v.targetType}:${v.targetId}`;
+          myVotesMap.set(k, (myVotesMap.get(k) ?? 0) + 1);
+        }
+        myVotesUsed = stash.votes.length;
+      }
+
+      return {
+        ...incoming,
+        myVotesUsed,
+        cards: incoming.cards.map((c) => {
+          const localText = c.isMine && !c.text && plaintexts[c.id] ? plaintexts[c.id] : c.text;
+          const localVotes = myVotesMap.get(`card:${c.id}`);
+          return {
+            ...c,
+            text: localText,
+            hidden: c.isMine && localText ? false : c.hidden,
+            myVotes: localVotes !== undefined ? localVotes : c.myVotes,
+          };
+        }),
+        groups: incoming.groups.map((g) => {
+          const localVotes = myVotesMap.get(`group:${g.id}`);
+          return localVotes !== undefined ? { ...g, myVotes: localVotes } : g;
+        }),
+      };
+    },
+    [getLocalPlaintexts]
+  );
 
   const publishEnvelope = useCallback(
     async (env: WireEnvelope) => {
-      // Local same-browser fast path
+      // Upgrade direct peer<->host envelopes to ML-KEM-768 forward-secret PQ session box when established
+      let wireEnv: WireEnvelope = env;
+      if (env.dir === 'c2h' && myHostSessionKeyRef.current) {
+        const box = await encryptJson(myHostSessionKeyRef.current, env);
+        wireEnv = { dir: 'pq_box', from: clientId, to: 'host', box };
+      } else if (env.dir === 'h2c') {
+        const peerKey = peerSessionKeysRef.current.get(env.to);
+        if (peerKey) {
+          const box = await encryptJson(peerKey, env);
+          wireEnv = { dir: 'pq_box', from: clientId, to: env.to, box };
+        }
+      }
+
+      // Same-browser fast path
       try {
-        bcRef.current?.postMessage(env);
+        bcRef.current?.postMessage(wireEnv);
       } catch {
         // ignore
       }
 
-      const key = cryptoKeyRef.current;
+      const key = roomTransportKeyRef.current;
       if (!key) return;
       const openSockets = Array.from(socketsRef.current).filter(
         (ws) => ws.readyState === WebSocket.OPEN
       );
       if (openSockets.length === 0) return;
 
-      const content = await encryptEnvelope(key, env);
+      const content = await encryptJson(key, wireEnv);
       const ev = finalizeEvent(
         {
           kind: EPHEMERAL_KIND,
           created_at: Math.floor(Date.now() / 1000),
           tags: [
-            ['t', roomId],
+            ['t', relayTagRef.current],
             ['r', Math.random().toString(36).slice(2, 10)],
           ],
           content,
         },
-        secretKeyRef.current
+        nostrSecretKeyRef.current
       );
       seenEventIdsRef.current.add(ev.id);
       const frame = JSON.stringify(['EVENT', ev]);
@@ -178,28 +309,171 @@ export function useP2PRoom(roomId: string, roomKey: string, displayName: string)
         try {
           ws.send(frame);
         } catch {
-          // ignore per-relay send error
+          // ignore per-relay error
         }
       }
     },
-    [roomId]
+    [clientId]
   );
+
+  const renderCrdtBoard = useCallback(() => {
+    const store = crdtRef.current;
+    if (!store) return;
+    const snap = store.toRetroRoom();
+    if (!snap) return;
+    gotBoardRef.current = true;
+    saveCrdtState(roomId, store.encodeFullState());
+    if (isHost) {
+      saveHostedRoomData(roomId, JSON.stringify(snap));
+    }
+    const presence = getPresenceList();
+    setBoard(
+      buildBoardState(
+        snap,
+        clientId,
+        isHost ? 'facilitator' : 'participant',
+        presence,
+        getLocalPlaintexts(),
+        blindVoteStashRef.current?.votes
+      )
+    );
+  }, [roomId, isHost, clientId, getPresenceList, getLocalPlaintexts]);
 
   const broadcastFromHost = useCallback(() => {
     const room = roomRef.current;
     if (!room) return;
     saveHostedRoomData(roomId, JSON.stringify(room));
     const presence = getPresenceList();
-    setBoard(buildBoardState(room, clientId, 'facilitator', presence));
+    setBoard(
+      buildBoardState(
+        room,
+        clientId,
+        'facilitator',
+        presence,
+        getLocalPlaintexts(),
+        blindVoteStashRef.current?.votes
+      )
+    );
 
     for (const entry of peersRef.current.values()) {
+      if (entry.clientId === clientId) continue;
       const msg: HostToClientMessage = {
         type: 'board_state',
         board: buildBoardState(room, entry.clientId, 'participant', presence),
       };
       void publishEnvelope({ dir: 'h2c', to: entry.clientId, payload: msg });
     }
-  }, [roomId, clientId, getPresenceList, publishEnvelope]);
+  }, [roomId, clientId, getPresenceList, getLocalPlaintexts, publishEnvelope]);
+
+  const processCardRevealKeys = useCallback(
+    async (keys: { cardId: string; cardKeyB64: string }[]) => {
+      if (crdtEnabled) {
+        const store = crdtRef.current;
+        if (!store) return;
+        const snap = store.toRetroRoom();
+        if (!snap) return;
+        let anyChanged = false;
+        for (const item of keys) {
+          const card = snap.cards.find((c) => c.id === item.cardId);
+          if (!card?.sealed) continue;
+          const verifiedText = await unsealCardText(
+            card.sealed.ciphertext,
+            card.sealed.commitment,
+            item.cardKeyB64
+          );
+          if (verifiedText !== null) {
+            const updateB64 = store.applyAction(
+              { clientId: card.authorId, name: card.authorName, avatarColor: card.authorColor, role: 'participant' },
+              {
+                type: 'reveal_card',
+                cardId: card.id,
+                text: verifiedText,
+                commitment: card.sealed.commitment,
+              },
+              peersRef.current.size + 1
+            );
+            if (updateB64) {
+              anyChanged = true;
+              void publishEnvelope({ dir: 'crdt_update', from: clientId, updateB64 });
+            }
+          }
+        }
+        if (anyChanged) renderCrdtBoard();
+      } else if (isHost && roomRef.current) {
+        const room = roomRef.current;
+        let anyChanged = false;
+        for (const item of keys) {
+          const card = room.cards.find((c) => c.id === item.cardId);
+          if (!card?.sealed) continue;
+          const verifiedText = await unsealCardText(
+            card.sealed.ciphertext,
+            card.sealed.commitment,
+            item.cardKeyB64
+          );
+          if (verifiedText !== null) {
+            const ok = applyRoomAction(
+              room,
+              { clientId: card.authorId, name: card.authorName, avatarColor: card.authorColor, role: 'participant' },
+              {
+                type: 'reveal_card',
+                cardId: card.id,
+                text: verifiedText,
+                commitment: card.sealed.commitment,
+              },
+              peersRef.current.size + 1
+            );
+            if (ok) anyChanged = true;
+          }
+        }
+        if (anyChanged) broadcastFromHost();
+      }
+    },
+    [crdtEnabled, isHost, clientId, publishEnvelope, renderCrdtBoard, broadcastFromHost]
+  );
+
+  const processVoteRevealProof = useCallback(
+    async (
+      voterClientId: string,
+      votes: { targetType: 'card' | 'group'; targetId: string }[],
+      saltB64: string
+    ) => {
+      if (crdtEnabled) {
+        const store = crdtRef.current;
+        if (!store) return;
+        const snap = store.toRetroRoom();
+        if (!snap) return;
+        const commit = snap.voteCommits?.[voterClientId];
+        if (commit) {
+          const valid = await verifyVotesCommitment(votes, saltB64, commit.commitment);
+          if (!valid) return;
+        }
+        const updateB64 = store.applyAction(
+          { clientId: voterClientId, name: 'Voter', avatarColor: pickColor(voterClientId), role: 'participant' },
+          { type: 'reveal_votes', votes },
+          peersRef.current.size + 1
+        );
+        if (updateB64) {
+          renderCrdtBoard();
+          void publishEnvelope({ dir: 'crdt_update', from: clientId, updateB64 });
+        }
+      } else if (isHost && roomRef.current) {
+        const room = roomRef.current;
+        const commit = room.voteCommits?.[voterClientId];
+        if (commit) {
+          const valid = await verifyVotesCommitment(votes, saltB64, commit.commitment);
+          if (!valid) return;
+        }
+        const ok = applyRoomAction(
+          room,
+          { clientId: voterClientId, name: 'Voter', avatarColor: pickColor(voterClientId), role: 'participant' },
+          { type: 'reveal_votes', votes },
+          peersRef.current.size + 1
+        );
+        if (ok) broadcastFromHost();
+      }
+    },
+    [crdtEnabled, isHost, clientId, publishEnvelope, renderCrdtBoard, broadcastFromHost]
+  );
 
   const handleIncomingClientMsg = useCallback(
     (fromId: string, msg: ClientToHostMessage) => {
@@ -212,6 +486,7 @@ export function useP2PRoom(roomId: string, roomKey: string, displayName: string)
           clientId: fromId,
           name: 'Anonymous',
           avatarColor: pickColor(fromId),
+          role: 'participant',
           isWriting: false,
           lastSeen: Date.now(),
         };
@@ -223,10 +498,21 @@ export function useP2PRoom(roomId: string, roomKey: string, displayName: string)
         entry.clientId = msg.clientId || fromId;
         entry.name = (msg.name || '').trim() || 'Anonymous';
         entry.avatarColor = pickColor(entry.clientId);
+        if (hostKemPairRef.current) {
+          void publishEnvelope({
+            dir: 'kem_offer',
+            from: clientId,
+            kemPubKeyB64: hostKemPairRef.current.publicKeyB64,
+          });
+        }
         broadcastFromHost();
       } else if (msg.type === 'writing') {
         entry.isWriting = Boolean(msg.isWriting);
         broadcastFromHost();
+      } else if (msg.type === 'card_reveal_keys') {
+        void processCardRevealKeys(msg.keys);
+      } else if (msg.type === 'vote_reveal_proof') {
+        void processVoteRevealProof(entry.clientId, msg.votes, msg.saltB64);
       } else if (msg.type === 'action') {
         const changed = applyRoomAction(
           activeRoom,
@@ -242,13 +528,120 @@ export function useP2PRoom(roomId: string, roomKey: string, displayName: string)
         if (changed) broadcastFromHost();
       }
     },
-    [broadcastFromHost]
+    [clientId, broadcastFromHost, publishEnvelope, processCardRevealKeys, processVoteRevealProof]
   );
+
+  // Auto-release commit-reveal card keys when cardsRevealed becomes true
+  useEffect(() => {
+    if (!board) return;
+    const revealed = board.settings.cardsRevealed || board.phase !== 'write';
+    if (!revealed) return;
+
+    const myKeysToRelease: { cardId: string; cardKeyB64: string }[] = [];
+    for (const c of board.cards) {
+      if (c.isMine && sealedCardsRef.current[c.id]) {
+        // Release if still sealed on the underlying room/CRDT
+        const rawRoom = crdtEnabled ? crdtRef.current?.toRetroRoom() : roomRef.current;
+        const internal = rawRoom?.cards.find((ic) => ic.id === c.id);
+        const needsRelease = rawRoom ? Boolean(internal?.sealed) : true;
+        if (needsRelease) {
+          myKeysToRelease.push({
+            cardId: c.id,
+            cardKeyB64: sealedCardsRef.current[c.id].cardKeyB64,
+          });
+        }
+      }
+    }
+    if (myKeysToRelease.length === 0) return;
+
+    if (crdtEnabled) {
+      void processCardRevealKeys(myKeysToRelease);
+      void publishEnvelope({
+        dir: 'broadcast_card_keys',
+        from: clientId,
+        keys: myKeysToRelease,
+      });
+    } else if (isHost) {
+      void processCardRevealKeys(myKeysToRelease);
+    } else {
+      void publishEnvelope({
+        dir: 'c2h',
+        from: clientId,
+        payload: { type: 'card_reveal_keys', keys: myKeysToRelease },
+      });
+    }
+  }, [
+    board?.settings.cardsRevealed,
+    board?.phase,
+    board?.cards.length,
+    crdtEnabled,
+    isHost,
+    clientId,
+    processCardRevealKeys,
+    publishEnvelope,
+  ]);
+
+  // Auto-release blind vote proofs when votesRevealed becomes true
+  useEffect(() => {
+    if (!board) return;
+    const revealed =
+      board.settings.votesRevealed ||
+      board.phase === 'discuss' ||
+      board.phase === 'actions' ||
+      board.phase === 'close';
+    if (!revealed) return;
+
+    const stash = blindVoteStashRef.current;
+    if (!stash || stash.revealed || stash.votes.length === 0) return;
+    stash.revealed = true;
+    saveBlindVoteStash(roomId, stash);
+
+    if (crdtEnabled) {
+      void processVoteRevealProof(clientId, stash.votes, stash.saltB64);
+      void publishEnvelope({
+        dir: 'broadcast_vote_proof',
+        from: clientId,
+        votes: stash.votes,
+        saltB64: stash.saltB64,
+      });
+    } else if (isHost) {
+      void processVoteRevealProof(clientId, stash.votes, stash.saltB64);
+    } else {
+      void publishEnvelope({
+        dir: 'c2h',
+        from: clientId,
+        payload: {
+          type: 'vote_reveal_proof',
+          votes: stash.votes,
+          saltB64: stash.saltB64,
+        },
+      });
+    }
+  }, [
+    board?.settings.votesRevealed,
+    board?.phase,
+    roomId,
+    crdtEnabled,
+    isHost,
+    clientId,
+    processVoteRevealProof,
+    publishEnvelope,
+  ]);
 
   // Keep display name updated live
   useEffect(() => {
-    hostNameRef.current = safeName;
-    if (isHost && roomRef.current) {
+    myNameRef.current = safeName;
+    if (crdtEnabled) {
+      if (crdtRef.current?.hasMeta()) renderCrdtBoard();
+      void publishEnvelope({
+        dir: 'presence',
+        from: clientId,
+        name: safeName,
+        avatarColor: myColor,
+        role: isHost ? 'facilitator' : 'participant',
+        isWriting: myWritingRef.current,
+      });
+    } else if (isHost && roomRef.current) {
       broadcastFromHost();
     } else if (!isHost) {
       void publishEnvelope({
@@ -257,9 +650,9 @@ export function useP2PRoom(roomId: string, roomKey: string, displayName: string)
         payload: { type: 'hello', clientId, name: safeName },
       });
     }
-  }, [safeName, isHost, clientId, broadcastFromHost, publishEnvelope]);
+  }, [safeName, isHost, crdtEnabled, clientId, myColor, broadcastFromHost, renderCrdtBoard, publishEnvelope]);
 
-  // Main multi-relay WSS + BroadcastChannel lifecycle
+  // Main multi-relay PQ E2E WSS + optional CRDT + BroadcastChannel lifecycle
   useEffect(() => {
     if (!roomKey) {
       setError('Invalid invite link: missing encryption key.');
@@ -268,36 +661,37 @@ export function useP2PRoom(roomId: string, roomKey: string, displayName: string)
 
     let closed = false;
     gotBoardRef.current = false;
+    setPqForwardSecret(false);
     setError(null);
-    setStatusText('Connecting to encrypted WSS relays (port 443)...');
-
-    const bc =
-      typeof BroadcastChannel !== 'undefined'
-        ? new BroadcastChannel(`syncro-room:${roomId}`)
-        : null;
-    bcRef.current = bc;
-
-    const handleEnvelope = (env: WireEnvelope) => {
-      if (closed) return;
-      if (isHost && env.dir === 'c2h') {
-        handleIncomingClientMsg(env.from, env.payload);
-      } else if (!isHost && env.dir === 'h2c' && env.to === clientId) {
-        if (env.payload.type === 'board_state') {
-          gotBoardRef.current = true;
-          setConnected(true);
-          setError(null);
-          setBoard(env.payload.board);
-        }
-      }
-    };
-
-    if (bc) {
-      bc.onmessage = (ev: MessageEvent<WireEnvelope>) => {
-        if (ev.data && typeof ev.data === 'object') handleEnvelope(ev.data);
-      };
-    }
+    setStatusText(
+      crdtEnabled
+        ? 'Connecting over PQ-safe E2E WSS relays (CRDT mode)...'
+        : 'Connecting over PQ-safe E2E WSS relays...'
+    );
 
     if (isHost) {
+      hostKemPairRef.current = generateKemKeypair();
+    }
+
+    if (crdtEnabled) {
+      const store = new CrdtRoomStore();
+      crdtRef.current = store;
+      const savedCrdt = loadCrdtState(roomId);
+      if (savedCrdt) {
+        store.applyRemoteUpdate(savedCrdt);
+      }
+      if (isHost && !store.hasMeta()) {
+        const raw = loadHostedRoomData(roomId);
+        if (!raw) {
+          setError('Hosted room data not found in this tab.');
+          return;
+        }
+        store.initFromRoom(JSON.parse(raw) as RetroRoom);
+      }
+      if (store.hasMeta()) {
+        renderCrdtBoard();
+      }
+    } else if (isHost) {
       const raw = loadHostedRoomData(roomId);
       if (!raw) {
         setError('Hosted room data not found in this tab.');
@@ -305,7 +699,182 @@ export function useP2PRoom(roomId: string, roomKey: string, displayName: string)
       }
       const room = JSON.parse(raw) as RetroRoom;
       roomRef.current = room;
-      setBoard(buildBoardState(room, clientId, 'facilitator', getPresenceList()));
+      setBoard(
+        buildBoardState(
+          room,
+          clientId,
+          'facilitator',
+          getPresenceList(),
+          getLocalPlaintexts(),
+          blindVoteStashRef.current?.votes
+        )
+      );
+    }
+
+    const bc =
+      typeof BroadcastChannel !== 'undefined'
+        ? new BroadcastChannel(`syncro-room:${roomId}`)
+        : null;
+    bcRef.current = bc;
+
+    const handleEnvelope = async (env: WireEnvelope) => {
+      if (closed) return;
+
+      // Unwrap ML-KEM-768 forward-secret PQ session box
+      if (env.dir === 'pq_box') {
+        if (isHost && env.to === 'host') {
+          const peerKey = peerSessionKeysRef.current.get(env.from);
+          if (!peerKey) return;
+          const inner = await decryptJson<WireEnvelope>(peerKey, env.box);
+          if (inner) await handleEnvelope(inner);
+        } else if (!isHost && env.to === clientId && myHostSessionKeyRef.current) {
+          const inner = await decryptJson<WireEnvelope>(myHostSessionKeyRef.current, env.box);
+          if (inner) await handleEnvelope(inner);
+        }
+        return;
+      }
+
+      // ML-KEM-768 Post-Quantum Forward-Secret Handshake
+      if (env.dir === 'kem_offer' && !isHost && env.from !== clientId) {
+        if (kemHandshookWithRef.current === env.kemPubKeyB64) return;
+        try {
+          const { cipherTextB64, sharedSecret } = kemEncapsulate(env.kemPubKeyB64);
+          const sessionKey = await derivePqSessionKey(roomKey, sharedSecret, roomId, clientId);
+          kemHandshookWithRef.current = env.kemPubKeyB64;
+          myHostSessionKeyRef.current = sessionKey;
+          setPqForwardSecret(true);
+          await publishEnvelope({
+            dir: 'kem_accept',
+            from: clientId,
+            to: env.from,
+            kemCipherTextB64: cipherTextB64,
+          });
+        } catch {
+          // ignore malformed offer
+        }
+        return;
+      }
+
+      if (env.dir === 'kem_accept' && isHost && env.to === clientId && hostKemPairRef.current) {
+        try {
+          const sharedSecret = kemDecapsulate(env.kemCipherTextB64, hostKemPairRef.current.secretKey);
+          const sessionKey = await derivePqSessionKey(roomKey, sharedSecret, roomId, env.from);
+          peerSessionKeysRef.current.set(env.from, sessionKey);
+          setPqForwardSecret(true);
+        } catch {
+          // ignore malformed ciphertext
+        }
+        return;
+      }
+
+      // Presence broadcast (used in CRDT mode)
+      if (env.dir === 'presence' && env.from !== clientId) {
+        peersRef.current.set(env.from, {
+          clientId: env.from,
+          name: env.name || 'Anonymous',
+          avatarColor: env.avatarColor || pickColor(env.from),
+          role: env.role,
+          isWriting: Boolean(env.isWriting),
+          lastSeen: Date.now(),
+        });
+        if (crdtEnabled && crdtRef.current?.hasMeta()) {
+          renderCrdtBoard();
+        }
+        return;
+      }
+
+      // CRDT mode envelopes
+      if (crdtEnabled && crdtRef.current) {
+        if (env.dir === 'crdt_sync_req' && env.from !== clientId) {
+          if (crdtRef.current.hasMeta()) {
+            const diff = crdtRef.current.encodeDiffFrom(env.stateVectorB64);
+            void publishEnvelope({
+              dir: 'crdt_sync_res',
+              from: clientId,
+              to: env.from,
+              updateB64: diff,
+            });
+            if (isHost && hostKemPairRef.current) {
+              void publishEnvelope({
+                dir: 'kem_offer',
+                from: clientId,
+                kemPubKeyB64: hostKemPairRef.current.publicKeyB64,
+              });
+            }
+          }
+          return;
+        }
+
+        if (env.dir === 'crdt_sync_res' && env.to === clientId) {
+          if (crdtRef.current.applyRemoteUpdate(env.updateB64) && crdtRef.current.hasMeta()) {
+            setConnected(true);
+            setError(null);
+            renderCrdtBoard();
+          }
+          return;
+        }
+
+        if (env.dir === 'crdt_update' && env.from !== clientId) {
+          if (crdtRef.current.applyRemoteUpdate(env.updateB64) && crdtRef.current.hasMeta()) {
+            setConnected(true);
+            setError(null);
+            renderCrdtBoard();
+          }
+          return;
+        }
+
+        // ML-DSA-65 PQ-signed Facilitator control action
+        if (env.dir === 'fac_control' && env.from !== clientId) {
+          if (env.seq <= facSeqSeenRef.current) return;
+          const fpOk = await verifyPubKeyFingerprint(env.publicKeyB64, facFingerprint);
+          if (!fpOk) return;
+          const sigOk = verifyFacilitatorCommand(
+            env.publicKeyB64,
+            { roomId, seq: env.seq, action: env.action },
+            env.signatureB64
+          );
+          if (!sigOk) return;
+          facSeqSeenRef.current = env.seq;
+          crdtRef.current.applyAction(
+            { clientId: env.from, name: 'Facilitator', avatarColor: pickColor(env.from), role: 'facilitator' },
+            env.action,
+            peersRef.current.size + 1
+          );
+          renderCrdtBoard();
+          return;
+        }
+
+        if (env.dir === 'broadcast_card_keys' && env.from !== clientId) {
+          await processCardRevealKeys(env.keys);
+          return;
+        }
+
+        if (env.dir === 'broadcast_vote_proof' && env.from !== clientId) {
+          await processVoteRevealProof(env.from, env.votes, env.saltB64);
+          return;
+        }
+      }
+
+      // Non-CRDT (Facilitator-hosted) mode envelopes
+      if (!crdtEnabled) {
+        if (isHost && env.dir === 'c2h') {
+          handleIncomingClientMsg(env.from, env.payload);
+        } else if (!isHost && env.dir === 'h2c' && env.to === clientId) {
+          if (env.payload.type === 'board_state') {
+            gotBoardRef.current = true;
+            setConnected(true);
+            setError(null);
+            lastRemoteBoardRef.current = env.payload.board;
+            setBoard(applyLocalParticipantOverlay(env.payload.board));
+          }
+        }
+      }
+    };
+
+    if (bc) {
+      bc.onmessage = (ev: MessageEvent<WireEnvelope>) => {
+        if (ev.data && typeof ev.data === 'object') void handleEnvelope(ev.data);
+      };
     }
 
     let helloTimer: number | undefined;
@@ -321,10 +890,47 @@ export function useP2PRoom(roomId: string, roomKey: string, displayName: string)
       if (openCount > 0) {
         setConnected(true);
         if (!isHost && !gotBoardRef.current) {
-          setStatusText(`Connected to ${openCount} relay(s), waiting for Facilitator...`);
+          setStatusText(`Connected to ${openCount} PQ E2E relay(s), syncing room...`);
         }
       } else {
         setConnected(false);
+      }
+    };
+
+    const sendJoinHandshake = () => {
+      if (crdtEnabled && crdtRef.current) {
+        void publishEnvelope({
+          dir: 'presence',
+          from: clientId,
+          name: myNameRef.current,
+          avatarColor: myColor,
+          role: isHost ? 'facilitator' : 'participant',
+          isWriting: myWritingRef.current,
+        });
+        void publishEnvelope({
+          dir: 'crdt_sync_req',
+          from: clientId,
+          stateVectorB64: crdtRef.current.encodeStateVector(),
+        });
+        if (isHost && hostKemPairRef.current) {
+          void publishEnvelope({
+            dir: 'kem_offer',
+            from: clientId,
+            kemPubKeyB64: hostKemPairRef.current.publicKeyB64,
+          });
+        }
+      } else if (!isHost) {
+        void publishEnvelope({
+          dir: 'c2h',
+          from: clientId,
+          payload: { type: 'hello', clientId, name: myNameRef.current },
+        });
+      } else if (hostKemPairRef.current) {
+        void publishEnvelope({
+          dir: 'kem_offer',
+          from: clientId,
+          kemPubKeyB64: hostKemPairRef.current.publicKeyB64,
+        });
       }
     };
 
@@ -345,15 +951,14 @@ export function useP2PRoom(roomId: string, roomKey: string, displayName: string)
         }
         updateConnectedFlag();
         const subId = `syncro_${Math.random().toString(36).slice(2, 8)}`;
-        ws.send(JSON.stringify(['REQ', subId, { kinds: [EPHEMERAL_KIND], '#t': [roomId] }]));
-
-        if (!isHost) {
-          void publishEnvelope({
-            dir: 'c2h',
-            from: clientId,
-            payload: { type: 'hello', clientId, name: hostNameRef.current },
-          });
-        }
+        ws.send(
+          JSON.stringify([
+            'REQ',
+            subId,
+            { kinds: [EPHEMERAL_KIND], '#t': [relayTagRef.current] },
+          ])
+        );
+        sendJoinHandshake();
       };
 
       ws.onmessage = async (event) => {
@@ -370,10 +975,10 @@ export function useP2PRoom(roomId: string, roomKey: string, displayName: string)
             if (first) seenEventIdsRef.current.delete(first);
           }
 
-          const key = cryptoKeyRef.current;
+          const key = roomTransportKeyRef.current;
           if (!key) return;
-          const env = await decryptEnvelope(key, ev.content);
-          if (env) handleEnvelope(env);
+          const env = await decryptJson<WireEnvelope>(key, ev.content);
+          if (env) await handleEnvelope(env);
         } catch {
           // ignore malformed frames
         }
@@ -400,51 +1005,86 @@ export function useP2PRoom(roomId: string, roomKey: string, displayName: string)
       };
     };
 
-    void importRoomKey(roomKey).then((key) => {
+    void Promise.all([
+      deriveRoomTransportKey(roomKey, roomId),
+      deriveOpaqueRelayTag(roomKey, roomId),
+    ]).then(([key, tag]) => {
       if (closed) return;
-      cryptoKeyRef.current = key;
+      roomTransportKeyRef.current = key;
+      relayTagRef.current = tag;
 
       for (const url of RELAY_URLS) {
         connectRelay(url);
       }
 
+      sendJoinHandshake();
+
       if (!isHost) {
-        // Immediate BroadcastChannel hello + periodic retry until board arrives
-        const sendHello = () =>
-          void publishEnvelope({
-            dir: 'c2h',
-            from: clientId,
-            payload: { type: 'hello', clientId, name: hostNameRef.current },
-          });
-        sendHello();
         helloTimer = window.setInterval(() => {
           if (closed || gotBoardRef.current) {
             if (helloTimer) window.clearInterval(helloTimer);
             return;
           }
-          sendHello();
+          sendJoinHandshake();
         }, 1500);
 
-        // Periodic presence heartbeat every 30s
         heartbeatTimer = window.setInterval(() => {
-          if (!closed && gotBoardRef.current) sendHello();
-        }, 30_000);
+          if (!closed && gotBoardRef.current) sendJoinHandshake();
+        }, 25_000);
 
         connectTimeout = window.setTimeout(() => {
           if (!closed && !gotBoardRef.current) {
             setError(
-              'Could not reach the Facilitator. Make sure the Facilitator still has the retro tab open.'
+              crdtEnabled
+                ? 'Could not reach any room peer. Make sure the Facilitator or another participant has the retro open.'
+                : 'Could not reach the Facilitator. Make sure the Facilitator still has the retro tab open.'
             );
           }
         }, 15_000);
       } else {
+        heartbeatTimer = window.setInterval(() => {
+          if (!closed && crdtEnabled) sendJoinHandshake();
+        }, 25_000);
+
         hostTimerInterval = window.setInterval(() => {
-          const r = roomRef.current;
+          const r = crdtEnabled ? crdtRef.current?.toRetroRoom() : roomRef.current;
           if (!r || !r.timer.running || !r.timer.endAt) return;
           const rem = Math.max(0, Math.ceil((r.timer.endAt - Date.now()) / 1000));
           if (rem === 0) {
-            r.timer = { ...r.timer, remainingSec: 0, running: false, endAt: null };
-            broadcastFromHost();
+            if (crdtEnabled && crdtRef.current) {
+              const facId = loadFacilitatorIdentity(roomId);
+              const timerAct: RoomAction = { type: 'timer', action: 'pause' };
+              crdtRef.current.applyAction(
+                { clientId, name: myNameRef.current, avatarColor: myColor, role: 'facilitator' },
+                timerAct,
+                peersRef.current.size + 1
+              );
+              renderCrdtBoard();
+              if (facId) {
+                facSeqOutRef.current += 1;
+                const sig = signFacilitatorCommand(facId.secretKeyB64, {
+                  roomId,
+                  seq: facSeqOutRef.current,
+                  action: timerAct,
+                });
+                void publishEnvelope({
+                  dir: 'fac_control',
+                  from: clientId,
+                  seq: facSeqOutRef.current,
+                  action: timerAct,
+                  publicKeyB64: facId.publicKeyB64,
+                  signatureB64: sig,
+                });
+              }
+            } else if (roomRef.current) {
+              roomRef.current.timer = {
+                ...roomRef.current.timer,
+                remainingSec: 0,
+                running: false,
+                endAt: null,
+              };
+              broadcastFromHost();
+            }
           }
         }, 1000);
       }
@@ -468,54 +1108,222 @@ export function useP2PRoom(roomId: string, roomKey: string, displayName: string)
       socketsRef.current.clear();
       bc?.close();
       bcRef.current = null;
+      crdtRef.current?.destroy();
+      crdtRef.current = null;
     };
   }, [
     roomId,
     roomKey,
     isHost,
+    crdtEnabled,
+    facFingerprint,
     clientId,
+    myColor,
     attempt,
     getPresenceList,
+    getLocalPlaintexts,
+    applyLocalParticipantOverlay,
     broadcastFromHost,
+    renderCrdtBoard,
     handleIncomingClientMsg,
+    processCardRevealKeys,
+    processVoteRevealProof,
     publishEnvelope,
   ]);
 
   const dispatch = useCallback(
     (action: RoomAction) => {
-      if (isHost) {
-        const room = roomRef.current;
-        if (!room) return;
-        const changed = applyRoomAction(
-          room,
-          {
-            clientId,
-            name: hostNameRef.current,
-            avatarColor: myColor,
-            role: 'facilitator',
-          },
-          action,
-          peersRef.current.size + 1
-        );
-        if (changed) broadcastFromHost();
-      } else {
-        void publishEnvelope({
-          dir: 'c2h',
-          from: clientId,
-          payload: { type: 'action', action },
-        });
-      }
+      void (async () => {
+        const currentBoard = board;
+        const isBlindWrite =
+          currentBoard &&
+          currentBoard.phase === 'write' &&
+          !currentBoard.settings.cardsRevealed;
+        const isBlindVote =
+          currentBoard &&
+          currentBoard.phase === 'vote' &&
+          !currentBoard.settings.votesRevealed;
+
+        let preparedAction: RoomAction = action;
+
+        // Commit-reveal sealing for Write cards before Reveal
+        if (action.type === 'add_card' && isBlindWrite && action.text.trim()) {
+          const cardId = action.cardId || newId('card_');
+          const plainText = action.text.trim();
+          const sealed = await sealCardText(plainText);
+          sealedCardsRef.current = {
+            ...sealedCardsRef.current,
+            [cardId]: {
+              cardKeyB64: sealed.cardKeyB64,
+              plainText,
+              commitment: sealed.commitment,
+            },
+          };
+          saveSealedCardSecrets(roomId, sealedCardsRef.current);
+          preparedAction = {
+            type: 'add_card',
+            cardId,
+            columnId: action.columnId,
+            text: '',
+            sealed: { ciphertext: sealed.ciphertext, commitment: sealed.commitment },
+          };
+        } else if (
+          action.type === 'update_card' &&
+          isBlindWrite &&
+          typeof action.text === 'string' &&
+          action.text.trim()
+        ) {
+          const plainText = action.text.trim();
+          const sealed = await sealCardText(plainText);
+          sealedCardsRef.current = {
+            ...sealedCardsRef.current,
+            [action.cardId]: {
+              cardKeyB64: sealed.cardKeyB64,
+              plainText,
+              commitment: sealed.commitment,
+            },
+          };
+          saveSealedCardSecrets(roomId, sealedCardsRef.current);
+          preparedAction = {
+            ...action,
+            text: '',
+            sealed: { ciphertext: sealed.ciphertext, commitment: sealed.commitment },
+          };
+        } else if (action.type === 'vote' && isBlindVote && currentBoard) {
+          // Commit-reveal sealing for blind Votes before Reveal
+          const existing = blindVoteStashRef.current?.votes ? [...blindVoteStashRef.current.votes] : [];
+          if (action.delta > 0) {
+            if (existing.length >= currentBoard.settings.votesPerUser) return;
+            existing.push({ targetType: action.targetType, targetId: action.targetId });
+          } else if (action.delta < 0) {
+            const idx = existing.findIndex(
+              (v) => v.targetType === action.targetType && v.targetId === action.targetId
+            );
+            if (idx < 0) return;
+            existing.splice(idx, 1);
+          } else {
+            return;
+          }
+          const committed = await commitVotes(existing);
+          blindVoteStashRef.current = {
+            votes: existing,
+            saltB64: committed.saltB64,
+            commitment: committed.commitment,
+            revealed: false,
+          };
+          saveBlindVoteStash(roomId, blindVoteStashRef.current);
+          preparedAction = {
+            type: 'commit_votes',
+            commitment: committed.commitment,
+            count: committed.count,
+          };
+
+          // Immediate optimistic local overlay for non-CRDT participant
+          if (!crdtEnabled && !isHost && lastRemoteBoardRef.current) {
+            setBoard(applyLocalParticipantOverlay(lastRemoteBoardRef.current));
+          }
+        }
+
+        // Dispatch into CRDT mode or Facilitator-authoritative mode
+        if (crdtEnabled) {
+          const store = crdtRef.current;
+          if (!store) return;
+
+          if (isFacilitatorOnlyAction(preparedAction)) {
+            if (!isHost) return;
+            const facId = loadFacilitatorIdentity(roomId);
+            store.applyAction(
+              { clientId, name: myNameRef.current, avatarColor: myColor, role: 'facilitator' },
+              preparedAction,
+              peersRef.current.size + 1
+            );
+            renderCrdtBoard();
+            if (facId) {
+              facSeqOutRef.current += 1;
+              const sig = signFacilitatorCommand(facId.secretKeyB64, {
+                roomId,
+                seq: facSeqOutRef.current,
+                action: preparedAction,
+              });
+              void publishEnvelope({
+                dir: 'fac_control',
+                from: clientId,
+                seq: facSeqOutRef.current,
+                action: preparedAction,
+                publicKeyB64: facId.publicKeyB64,
+                signatureB64: sig,
+              });
+            }
+          } else {
+            const updateB64 = store.applyAction(
+              {
+                clientId,
+                name: myNameRef.current,
+                avatarColor: myColor,
+                role: isHost ? 'facilitator' : 'participant',
+              },
+              preparedAction,
+              peersRef.current.size + 1
+            );
+            if (updateB64) {
+              renderCrdtBoard();
+              void publishEnvelope({ dir: 'crdt_update', from: clientId, updateB64 });
+            }
+          }
+        } else if (isHost) {
+          const room = roomRef.current;
+          if (!room) return;
+          const changed = applyRoomAction(
+            room,
+            {
+              clientId,
+              name: myNameRef.current,
+              avatarColor: myColor,
+              role: 'facilitator',
+            },
+            preparedAction,
+            peersRef.current.size + 1
+          );
+          if (changed) broadcastFromHost();
+        } else {
+          void publishEnvelope({
+            dir: 'c2h',
+            from: clientId,
+            payload: { type: 'action', action: preparedAction },
+          });
+        }
+      })();
     },
-    [isHost, clientId, myColor, broadcastFromHost, publishEnvelope]
+    [
+      board,
+      roomId,
+      crdtEnabled,
+      isHost,
+      clientId,
+      myColor,
+      applyLocalParticipantOverlay,
+      broadcastFromHost,
+      renderCrdtBoard,
+      publishEnvelope,
+    ]
   );
 
   const sendWriting = useCallback(
     (isWriting: boolean) => {
-      if (isHost) {
-        if (hostWritingRef.current !== isWriting) {
-          hostWritingRef.current = isWriting;
-          broadcastFromHost();
-        }
+      if (myWritingRef.current === isWriting) return;
+      myWritingRef.current = isWriting;
+      if (crdtEnabled) {
+        if (crdtRef.current?.hasMeta()) renderCrdtBoard();
+        void publishEnvelope({
+          dir: 'presence',
+          from: clientId,
+          name: myNameRef.current,
+          avatarColor: myColor,
+          role: isHost ? 'facilitator' : 'participant',
+          isWriting,
+        });
+      } else if (isHost) {
+        broadcastFromHost();
       } else {
         void publishEnvelope({
           dir: 'c2h',
@@ -524,7 +1332,7 @@ export function useP2PRoom(roomId: string, roomKey: string, displayName: string)
         });
       }
     },
-    [isHost, clientId, broadcastFromHost, publishEnvelope]
+    [crdtEnabled, isHost, clientId, myColor, broadcastFromHost, renderCrdtBoard, publishEnvelope]
   );
 
   const retry = useCallback(() => {
@@ -532,5 +1340,16 @@ export function useP2PRoom(roomId: string, roomKey: string, displayName: string)
     setAttempt((a) => a + 1);
   }, []);
 
-  return { board, connected, statusText, error, isHost, dispatch, sendWriting, retry };
+  return {
+    board,
+    connected,
+    pqForwardSecret,
+    crdtEnabled,
+    statusText,
+    error,
+    isHost,
+    dispatch,
+    sendWriting,
+    retry,
+  };
 }

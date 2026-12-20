@@ -113,3 +113,95 @@ export function loadHostedRoomData(roomId: string): string | null {
 export function isHostedRoom(roomId: string): boolean {
   return loadHostedRoomData(roomId) !== null;
 }
+
+const FAC_ID_PREFIX = 'syncro_fac_pq:';
+const SEALED_CARDS_PREFIX = 'syncro_sealed_cards:';
+const BLIND_VOTES_PREFIX = 'syncro_blind_votes:';
+const CRDT_STATE_PREFIX = 'syncro_crdt_state:';
+
+export interface StoredFacilitatorIdentity {
+  publicKeyB64: string;
+  secretKeyB64: string;
+  fingerprint: string;
+}
+
+export function saveFacilitatorIdentity(roomId: string, id: StoredFacilitatorIdentity) {
+  try {
+    sessionStorage.setItem(`${FAC_ID_PREFIX}${roomId}`, JSON.stringify(id));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadFacilitatorIdentity(roomId: string): StoredFacilitatorIdentity | null {
+  try {
+    const raw = sessionStorage.getItem(`${FAC_ID_PREFIX}${roomId}`);
+    return raw ? (JSON.parse(raw) as StoredFacilitatorIdentity) : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface SealedCardSecret {
+  cardKeyB64: string;
+  plainText: string;
+  commitment: string;
+}
+
+export function loadSealedCardSecrets(roomId: string): Record<string, SealedCardSecret> {
+  try {
+    const raw = sessionStorage.getItem(`${SEALED_CARDS_PREFIX}${roomId}`);
+    return raw ? (JSON.parse(raw) as Record<string, SealedCardSecret>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveSealedCardSecrets(roomId: string, map: Record<string, SealedCardSecret>) {
+  try {
+    sessionStorage.setItem(`${SEALED_CARDS_PREFIX}${roomId}`, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+export interface BlindVoteStash {
+  votes: { targetType: 'card' | 'group'; targetId: string }[];
+  saltB64: string;
+  commitment: string;
+  revealed: boolean;
+}
+
+export function loadBlindVoteStash(roomId: string): BlindVoteStash | null {
+  try {
+    const raw = sessionStorage.getItem(`${BLIND_VOTES_PREFIX}${roomId}`);
+    return raw ? (JSON.parse(raw) as BlindVoteStash) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveBlindVoteStash(roomId: string, stash: BlindVoteStash | null) {
+  try {
+    if (!stash) sessionStorage.removeItem(`${BLIND_VOTES_PREFIX}${roomId}`);
+    else sessionStorage.setItem(`${BLIND_VOTES_PREFIX}${roomId}`, JSON.stringify(stash));
+  } catch {
+    // ignore
+  }
+}
+
+export function saveCrdtState(roomId: string, stateB64: string) {
+  try {
+    sessionStorage.setItem(`${CRDT_STATE_PREFIX}${roomId}`, stateB64);
+  } catch {
+    // ignore
+  }
+}
+
+export function loadCrdtState(roomId: string): string | null {
+  try {
+    return sessionStorage.getItem(`${CRDT_STATE_PREFIX}${roomId}`);
+  } catch {
+    return null;
+  }
+}

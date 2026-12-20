@@ -23,7 +23,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { getClientId, saveRetroOutcome } from '../storage';
+import { getClientId, loadFacilitatorIdentity, saveRetroOutcome } from '../storage';
 import { useP2PRoom } from '../p2p';
 import { SharedTimer } from './SharedTimer';
 import { CloseSummaryView } from './CloseSummaryView';
@@ -38,6 +38,8 @@ import {
 interface RetroBoardProps {
   roomId: string;
   roomKey: string;
+  facilitatorFingerprint?: string;
+  crdtEnabled?: boolean;
   displayName: string;
   onChangeName: (name: string) => void;
   onBack: () => void;
@@ -99,16 +101,27 @@ const COL_STYLES: Record<
 export function RetroBoard({
   roomId,
   roomKey,
+  facilitatorFingerprint,
+  crdtEnabled: crdtEnabledProp,
   displayName,
   onChangeName,
   onBack,
   onSavedOutcome,
 }: RetroBoardProps) {
-  const { board, connected, statusText, error, dispatch, sendWriting, retry } = useP2PRoom(
-    roomId,
-    roomKey,
-    displayName
-  );
+  const {
+    board,
+    connected,
+    pqForwardSecret,
+    crdtEnabled,
+    statusText,
+    error,
+    dispatch,
+    sendWriting,
+    retry,
+  } = useP2PRoom(roomId, roomKey, displayName, {
+    crdtEnabled: crdtEnabledProp,
+    facilitatorFingerprint,
+  });
 
   const clientId = getClientId();
   const [copiedInvite, setCopiedInvite] = useState(false);
@@ -256,7 +269,11 @@ export function RetroBoard({
 
   const handleCopyInvite = () => {
     const base = `${window.location.origin}${window.location.pathname}`;
-    const url = `${base}#/r/${board.id}/${roomKey}`;
+    const fp = facilitatorFingerprint || loadFacilitatorIdentity(roomId)?.fingerprint || '';
+    const params = new URLSearchParams();
+    if (fp) params.set('fp', fp);
+    params.set('crdt', crdtEnabled ? '1' : '0');
+    const url = `${base}#/r/${board.id}/${roomKey}?${params.toString()}`;
     navigator.clipboard.writeText(url).catch(() => {});
     setCopiedInvite(true);
     window.setTimeout(() => setCopiedInvite(false), 2000);
@@ -706,6 +723,25 @@ export function RetroBoard({
                     </>
                   )}
                 </span>
+                <span>·</span>
+                <span
+                  className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium"
+                  title="Post-quantum E2E: ML-KEM-768 (FIPS 203) + ML-DSA-65 (FIPS 204) + AES-256-GCM + SHA-256 commit-reveal"
+                >
+                  <Lock className="w-3 h-3" />
+                  {pqForwardSecret ? 'PQ-FS E2E' : 'PQ E2E'}
+                </span>
+                {crdtEnabled && (
+                  <>
+                    <span>·</span>
+                    <span
+                      className="text-blue-600 dark:text-blue-400 font-medium"
+                      title="Yjs CRDT peer-to-peer sync enabled"
+                    >
+                      CRDT
+                    </span>
+                  </>
+                )}
               </div>
             </div>
           </div>

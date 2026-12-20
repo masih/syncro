@@ -9,9 +9,10 @@ import {
   Trash2,
   User as UserIcon,
 } from 'lucide-react';
-import { downloadMarkdownFile, saveHostedRoomData } from '../storage';
+import { downloadMarkdownFile, saveFacilitatorIdentity, saveHostedRoomData } from '../storage';
 import { createRoom } from '../roomEngine';
-import { generateRoomKey } from '../p2p';
+import { generateFacilitatorIdentity, generateRoomKey } from '../pqCrypto';
+import { getDefaultCrdtFlag } from '../crdtRoom';
 import { BUILTIN_TEMPLATES, type SavedRetroOutcome } from '../../shared/types';
 
 interface HomeScreenProps {
@@ -20,7 +21,7 @@ interface HomeScreenProps {
   dark: boolean;
   onToggleDark: () => void;
   savedOutcomes: SavedRetroOutcome[];
-  onOpenRoom: (roomId: string, roomKey: string) => void;
+  onOpenRoom: (roomId: string, roomKey: string, facFingerprint: string, crdtEnabled: boolean) => void;
   onViewOutcome: (outcome: SavedRetroOutcome) => void;
   onDeleteOutcome: (id: string) => void;
 }
@@ -46,6 +47,7 @@ export function HomeScreen({
   const [templateId, setTemplateId] = useState(BUILTIN_TEMPLATES[0].id);
   const [anonymous, setAnonymous] = useState(false);
   const [includeCheckin, setIncludeCheckin] = useState(true);
+  const [crdtEnabled, setCrdtEnabled] = useState<boolean>(getDefaultCrdtFlag);
   const [votesPerUser, setVotesPerUser] = useState(3);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -64,7 +66,7 @@ export function HomeScreen({
     }
   };
 
-  const handleStart = (e: React.FormEvent) => {
+  const handleStart = async (e: React.FormEvent) => {
     e.preventDefault();
     const title = [periodLabel.trim(), topic.trim()].filter(Boolean).join(' — ');
     if (!title) return;
@@ -75,9 +77,12 @@ export function HomeScreen({
       anonymous,
       includeCheckin,
       votesPerUser,
+      crdtEnabled,
     });
+    const facId = await generateFacilitatorIdentity();
+    saveFacilitatorIdentity(room.id, facId);
     saveHostedRoomData(room.id, JSON.stringify(room));
-    onOpenRoom(room.id, generateRoomKey());
+    onOpenRoom(room.id, generateRoomKey(), facId.fingerprint, crdtEnabled);
   };
 
   const handleCopyMd = async (o: SavedRetroOutcome) => {
@@ -132,7 +137,7 @@ export function HomeScreen({
           <div>
             <h1 className="text-xl font-semibold tracking-tight">Start a live retrospective</h1>
             <p className="text-xs text-[var(--text-muted)] mt-1">
-              Pure-browser live board (E2E-encrypted WebSocket relays, no backend). Keep this tab open while hosting, and save or copy the Markdown outcome when done.
+              Pure-browser live board (PQ-safe E2E WSS relays + commit-reveal blind cards/votes, no backend). Save or copy the Markdown outcome when done.
             </p>
           </div>
 
@@ -217,7 +222,7 @@ export function HomeScreen({
           </div>
 
           {/* Options */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <label className="flex items-center gap-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 cursor-pointer">
               <input
                 type="checkbox"
@@ -241,6 +246,19 @@ export function HomeScreen({
               <div>
                 <div className="text-xs font-medium">Include check-in</div>
                 <div className="text-[11px] text-[var(--text-muted)]">1–5 mood pulse</div>
+              </div>
+            </label>
+
+            <label className="flex items-center gap-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={crdtEnabled}
+                onChange={(e) => setCrdtEnabled(e.target.checked)}
+                className="rounded"
+              />
+              <div>
+                <div className="text-xs font-medium">CRDT peer sync</div>
+                <div className="text-[11px] text-[var(--text-muted)]">Survives host reload</div>
               </div>
             </label>
 

@@ -14,6 +14,11 @@ import {
   type TimerState,
 } from '../shared/types';
 
+export interface SealedBlob {
+  ciphertext: string;
+  commitment: string;
+}
+
 export interface InternalCard {
   id: string;
   columnId: string;
@@ -22,8 +27,14 @@ export interface InternalCard {
   authorName: string;
   authorColor: string;
   text: string;
+  sealed?: SealedBlob | null;
   reactions: Record<string, string[]>;
   createdAt: string;
+}
+
+export interface VoteCommitEntry {
+  commitment: string;
+  count: number;
 }
 
 export interface InternalGroup {
@@ -56,6 +67,7 @@ export interface RetroRoom {
   groups: InternalGroup[];
   cards: InternalCard[];
   votes: InternalVote[];
+  voteCommits?: Record<string, VoteCommitEntry>;
   comments: Comment[];
   actionItems: ActionItem[];
   moodRatings: MoodRating[];
@@ -67,18 +79,38 @@ export type RoomAction =
   | { type: 'set_focus'; itemId: string | null; itemType: 'card' | 'group' | null }
   | { type: 'timer'; action: 'start' | 'pause' | 'reset'; durationSec?: number }
   | { type: 'set_mood'; rating: number; note?: string }
-  | { type: 'add_card'; columnId: string; text: string }
-  | { type: 'update_card'; cardId: string; text?: string; columnId?: string; groupId?: string | null }
+  | { type: 'add_card'; cardId?: string; columnId: string; text: string; sealed?: SealedBlob }
+  | {
+      type: 'update_card';
+      cardId: string;
+      text?: string;
+      sealed?: SealedBlob;
+      columnId?: string;
+      groupId?: string | null;
+    }
+  | { type: 'reveal_card'; cardId: string; text: string; commitment: string }
   | { type: 'delete_card'; cardId: string }
   | { type: 'react_card'; cardId: string; emoji: string }
-  | { type: 'create_group'; columnId: string; title: string; cardIds: string[] }
+  | { type: 'create_group'; groupId?: string; columnId: string; title: string; cardIds: string[] }
   | { type: 'rename_group'; groupId: string; title: string }
   | { type: 'delete_group'; groupId: string }
   | { type: 'merge_group'; groupId: string }
   | { type: 'vote'; targetType: 'card' | 'group'; targetId: string; delta: number }
-  | { type: 'add_comment'; targetType: 'card' | 'group'; targetId: string; text: string }
-  | { type: 'add_action'; title: string; ownerName?: string | null; sourceCardId?: string | null }
+  | { type: 'commit_votes'; commitment: string; count: number }
+  | { type: 'reveal_votes'; votes: { targetType: 'card' | 'group'; targetId: string }[] }
+  | { type: 'add_comment'; commentId?: string; targetType: 'card' | 'group'; targetId: string; text: string }
+  | { type: 'add_action'; actionId?: string; title: string; ownerName?: string | null; sourceCardId?: string | null }
   | { type: 'delete_action'; actionId: string };
+
+export function isFacilitatorOnlyAction(action: RoomAction): boolean {
+  return (
+    action.type === 'set_phase' ||
+    action.type === 'update_settings' ||
+    action.type === 'set_focus' ||
+    action.type === 'timer' ||
+    action.type === 'merge_group'
+  );
+}
 
 export interface Actor {
   clientId: string;
@@ -130,6 +162,7 @@ export function createRoom(params: {
   anonymous?: boolean;
   votesPerUser?: number;
   includeCheckin?: boolean;
+  crdtEnabled?: boolean;
 }): RetroRoom {
   const tpl =
     BUILTIN_TEMPLATES.find((t) => t.id === params.templateId) ?? BUILTIN_TEMPLATES[0];
@@ -149,6 +182,7 @@ export function createRoom(params: {
       includeCheckin,
       cardsRevealed: false,
       votesRevealed: false,
+      crdtEnabled: params.crdtEnabled !== false,
     },
     focusedItemId: null,
     focusedItemType: null,
@@ -169,6 +203,7 @@ export function createRoom(params: {
     groups: [],
     cards: [],
     votes: [],
+    voteCommits: {},
     comments: [],
     actionItems: [],
     moodRatings: [],
@@ -270,7 +305,9 @@ export function buildBoardState(
   room: RetroRoom,
   viewerClientId: string,
   viewerRole: 'facilitator' | 'participant',
-  presence: PresenceUser[]
+  presence: PresenceUser[],
+  localPlaintexts?: Record<string, string>,
+  localBlindVotes?: { targetType: 'card' | 'group'; targetId: string }[]
 ): RetroBoardState {
   const showAllCards = room.settings.cardsRevealed || room.phase !== 'write';
   const showVotes =
@@ -292,15 +329,27 @@ export function buildBoardState(
     }
   }
 
+  // During blind voting before reveal, overlay the viewer's own locally sealed votes
+  if (!showVotes && localBlindVotes && localBlindVotes.length > 0 && myVotesUsed === 0) {
+    for (const v of localBlindVotes) {
+      const key = `${v.targetType}:${v.targetId}`;
+      myVotesUsed += 1;
+      myVotesMap.set(key, (myVotesMap.get(key) ?? 0) + 1);
+    }
+  }
+
   const cards: Card[] = room.cards.map((c) => {
     const isMine = c.authorId === viewerClientId;
-    const hidden = !showAllCards && !isMine;
+    const isStillSealed = Boolean(c.sealed) && !c.text;
+    const resolvedText =
+      c.text || (isMine && localPlaintexts?.[c.id]) || (showAllCards && isStillSealed ? 'Unlocking sealed card...' : '');
+    const hidden = (!showAllCards && !isMine) || (isStillSealed && !isMine);
     const key = `card:${c.id}`;
     return {
       id: c.id,
       columnId: c.columnId,
       groupId: c.groupId,
-      text: hidden ? '' : c.text,
+      text: hidden ? '' : resolvedText,
       hidden,
       isMine,
       authorName: room.settings.anonymous || hidden ? null : c.authorName,
@@ -445,15 +494,20 @@ export function applyRoomAction(
     }
 
     case 'add_card': {
-      if (room.status === 'closed' || !action.text.trim()) return false;
+      if (room.status === 'closed') return false;
+      const hasSealed = Boolean(action.sealed?.ciphertext && action.sealed?.commitment);
+      if (!hasSealed && !action.text.trim()) return false;
+      const id = action.cardId || newId('card_');
+      if (room.cards.some((c) => c.id === id)) return false;
       room.cards.push({
-        id: newId('card_'),
+        id,
         columnId: action.columnId,
         groupId: null,
         authorId: actor.clientId,
         authorName: actor.name,
         authorColor: actor.avatarColor,
-        text: action.text.trim(),
+        text: hasSealed ? '' : action.text.trim(),
+        sealed: hasSealed ? action.sealed : null,
         reactions: {},
         createdAt: new Date().toISOString(),
       });
@@ -464,12 +518,28 @@ export function applyRoomAction(
       if (room.status === 'closed') return false;
       const card = room.cards.find((c) => c.id === action.cardId);
       if (!card) return false;
-      if (typeof action.text === 'string') {
+      if (action.sealed?.ciphertext && action.sealed?.commitment) {
         if (card.authorId !== actor.clientId && !isFac) return false;
-        if (action.text.trim()) card.text = action.text.trim();
+        card.sealed = action.sealed;
+        card.text = '';
+      } else if (typeof action.text === 'string') {
+        if (card.authorId !== actor.clientId && !isFac) return false;
+        if (action.text.trim()) {
+          card.text = action.text.trim();
+          card.sealed = null;
+        }
       }
       if (typeof action.columnId === 'string') card.columnId = action.columnId;
       if (action.groupId !== undefined) card.groupId = action.groupId;
+      return true;
+    }
+
+    case 'reveal_card': {
+      const card = room.cards.find((c) => c.id === action.cardId);
+      if (!card || !card.sealed) return false;
+      if (card.sealed.commitment !== action.commitment) return false;
+      card.text = action.text.trim();
+      card.sealed = null;
       return true;
     }
 
@@ -502,7 +572,8 @@ export function applyRoomAction(
 
     case 'create_group': {
       if (room.status === 'closed') return false;
-      const groupId = newId('grp_');
+      const groupId = action.groupId || newId('grp_');
+      if (room.groups.some((g) => g.id === groupId)) return false;
       room.groups.push({
         id: groupId,
         columnId: action.columnId,
@@ -581,10 +652,37 @@ export function applyRoomAction(
       return false;
     }
 
+    case 'commit_votes': {
+      if (room.status === 'closed') return false;
+      if (!room.voteCommits) room.voteCommits = {};
+      room.voteCommits[actor.clientId] = {
+        commitment: action.commitment,
+        count: Math.max(0, Math.min(room.settings.votesPerUser, action.count)),
+      };
+      return true;
+    }
+
+    case 'reveal_votes': {
+      const capped = action.votes.slice(0, room.settings.votesPerUser);
+      room.votes = room.votes.filter((v) => v.clientId !== actor.clientId);
+      for (let i = 0; i < capped.length; i++) {
+        room.votes.push({
+          id: `vote_${actor.clientId}_${i}`,
+          clientId: actor.clientId,
+          targetType: capped[i].targetType,
+          targetId: capped[i].targetId,
+        });
+      }
+      if (room.voteCommits) delete room.voteCommits[actor.clientId];
+      return true;
+    }
+
     case 'add_comment': {
       if (room.status === 'closed' || !action.text.trim()) return false;
+      const id = action.commentId || newId('cmt_');
+      if (room.comments.some((c) => c.id === id)) return false;
       room.comments.push({
-        id: newId('cmt_'),
+        id,
         targetType: action.targetType,
         targetId: action.targetId,
         authorName: actor.name,
@@ -596,8 +694,10 @@ export function applyRoomAction(
 
     case 'add_action': {
       if (room.status === 'closed' || !action.title.trim()) return false;
+      const id = action.actionId || newId('act_');
+      if (room.actionItems.some((a) => a.id === id)) return false;
       room.actionItems.push({
-        id: newId('act_'),
+        id,
         title: action.title.trim(),
         ownerName: action.ownerName?.trim() || null,
         sourceCardId: action.sourceCardId || null,

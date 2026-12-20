@@ -14,16 +14,38 @@ import type { SavedRetroOutcome } from '../shared/types';
 
 type Route =
   | { view: 'home' }
-  | { view: 'room'; roomId: string; roomKey: string }
+  | {
+      view: 'room';
+      roomId: string;
+      roomKey: string;
+      facilitatorFingerprint?: string;
+      crdtEnabled?: boolean;
+    }
   | { view: 'saved'; outcomeId: string };
 
 function parseHashRoute(): Route {
   const hash = window.location.hash.replace(/^#/, '') || '/';
-  const roomMatch = hash.match(/^\/r\/([^/?#]+)(?:\/([^/?#]+))?/);
+  const [pathPart, queryPart] = hash.split('?');
+  const roomMatch = pathPart.match(/^\/r\/([^/?#]+)(?:\/([^/?#]+))?/);
   if (roomMatch) {
-    return { view: 'room', roomId: roomMatch[1], roomKey: roomMatch[2] || '' };
+    const params = new URLSearchParams(queryPart || '');
+    const crdtParam = params.get('crdt');
+    const crdtEnabled =
+      crdtParam === '0' || crdtParam === 'false'
+        ? false
+        : crdtParam === '1' || crdtParam === 'true'
+          ? true
+          : undefined;
+    const facilitatorFingerprint = params.get('fp') || undefined;
+    return {
+      view: 'room',
+      roomId: roomMatch[1],
+      roomKey: roomMatch[2] || '',
+      facilitatorFingerprint,
+      crdtEnabled,
+    };
   }
-  const savedMatch = hash.match(/^\/saved\/([^/?#]+)/);
+  const savedMatch = pathPart.match(/^\/saved\/([^/?#]+)/);
   if (savedMatch) return { view: 'saved', outcomeId: savedMatch[1] };
   return { view: 'home' };
 }
@@ -134,7 +156,7 @@ export function App() {
               </div>
               <h1 className="text-xl font-semibold">Join retrospective</h1>
               <p className="text-xs text-[var(--text-muted)]">
-                Syncs with the Facilitator over E2E-encrypted WebSockets (port 443).
+                Syncs over post-quantum E2E-encrypted WebSockets (port 443) with commit-reveal blind cards &amp; votes.
               </p>
             </div>
 
@@ -176,6 +198,8 @@ export function App() {
       <RetroBoard
         roomId={route.roomId}
         roomKey={route.roomKey}
+        facilitatorFingerprint={route.facilitatorFingerprint}
+        crdtEnabled={route.crdtEnabled}
         displayName={displayName}
         onChangeName={handleChangeName}
         onBack={() => navigate('/')}
@@ -191,7 +215,9 @@ export function App() {
       dark={dark}
       onToggleDark={() => setDark((d) => !d)}
       savedOutcomes={savedOutcomes}
-      onOpenRoom={(roomId, roomKey) => navigate(`/r/${roomId}/${roomKey}`)}
+      onOpenRoom={(roomId, roomKey, fp, crdt) =>
+        navigate(`/r/${roomId}/${roomKey}?fp=${encodeURIComponent(fp)}&crdt=${crdt ? '1' : '0'}`)
+      }
       onViewOutcome={(o) => navigate(`/saved/${o.id}`)}
       onDeleteOutcome={handleDeleteOutcome}
     />
