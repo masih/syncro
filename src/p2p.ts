@@ -120,6 +120,11 @@ type WireEnvelope =
       publicKeyB64: string;
       signatureB64: string;
     }
+  | {
+      dir: 'fac_state_sync';
+      from: string;
+      signedFacSnapshot: SignedFacSnapshot;
+    }
   | { dir: 'broadcast_card_keys'; from: string; keys: { cardId: string; cardKeyB64: string }[] }
   | {
       dir: 'broadcast_vote_proof';
@@ -140,12 +145,12 @@ interface PeerEntry {
 // Ephemeral Nostr event kind (NIP-16: forwarded in RAM, not stored on disk)
 const EPHEMERAL_KIND = 25123;
 
-// Public WSS relays on standard TLS port 443 (passes through VPNs and firewalls)
+// Public WSS relays on standard TLS port 443 (verified for ~16 KB PQ ephemeral kind 25123 roundtrips)
 const RELAY_URLS = [
-  'wss://relay.damus.io',
-  'wss://nos.lol',
-  'wss://relay.primal.net',
+  'wss://nostr.bitcoiner.social',
   'wss://offchain.pub',
+  'wss://relay.primal.net',
+  'wss://relay.siamstr.com',
 ];
 
 export interface UseP2PRoomOptions {
@@ -459,6 +464,13 @@ export function useP2PRoom(
         board: buildBoardState(room, entry.clientId, 'participant', presence),
       };
       void publishEnvelope({ dir: 'h2c', to: entry.clientId, payload: msg });
+    }
+    if (room.status === 'closed') {
+      const closedMsg: HostToClientMessage = {
+        type: 'board_state',
+        board: buildBoardState(room, '*', 'participant', presence),
+      };
+      void publishEnvelope({ dir: 'h2c', to: '*', payload: closedMsg });
     }
   }, [roomId, clientId, getPresenceList, getLocalPlaintexts, publishEnvelope]);
 
@@ -1066,6 +1078,25 @@ export function useP2PRoom(
           return;
         }
 
+        // ML-DSA-65 PQ-signed Facilitator state snapshot broadcast (authoritative sync & close delivery)
+        if (env.dir === 'fac_state_sync' && env.from !== clientId) {
+          const snap = env.signedFacSnapshot;
+          if (!snap || snap.seq < facSeqSeenRef.current) return;
+          const fpOk = await verifyPubKeyFingerprint(snap.publicKeyB64, facFingerprint);
+          if (!fpOk) return;
+          const sigOk = verifyFacilitatorCommand(
+            snap.publicKeyB64,
+            { type: 'fac_state', roomId, seq: snap.seq, state: snap.state },
+            snap.signatureB64
+          );
+          if (!sigOk) return;
+          facSeqSeenRef.current = Math.max(facSeqSeenRef.current, snap.seq);
+          signedFacSnapshotRef.current = snap;
+          crdtRef.current.setVerifiedFacilitatorState(snap.state);
+          renderCrdtBoard();
+          return;
+        }
+
         // ML-DSA-65 PQ-signed Facilitator control action (ONLY way to mutate phase/settings/status)
         if (env.dir === 'fac_control' && env.from !== clientId) {
           if (env.seq <= facSeqSeenRef.current) return;
@@ -1107,7 +1138,7 @@ export function useP2PRoom(
       if (!crdtEnabled) {
         if (isHost && env.dir === 'c2h') {
           handleIncomingClientMsg(env.from, env.payload);
-        } else if (!isHost && env.dir === 'h2c' && env.to === clientId) {
+        } else if (!isHost && env.dir === 'h2c' && (env.to === clientId || env.to === '*')) {
           if (env.payload.type === 'board_state') {
             gotBoardRef.current = true;
             setConnected(true);
@@ -1172,6 +1203,8 @@ export function useP2PRoom(
       }
     };
 
+    const relayAttempts = new Map<string, number>();
+
     const connectRelay = (url: string) => {
       if (closed) return;
       let ws: WebSocket;
@@ -1181,12 +1214,16 @@ export function useP2PRoom(
         return;
       }
       socketsRef.current.add(ws);
+      let opened = false;
+      let scheduled = false;
 
       ws.onopen = () => {
         if (closed) {
           ws.close();
           return;
         }
+        opened = true;
+        relayAttempts.set(url, 0);
         updateConnectedFlag();
         const subId = `syncro_${Math.random().toString(36).slice(2, 8)}`;
         ws.send(
@@ -1229,13 +1266,21 @@ export function useP2PRoom(
       };
 
       const scheduleReconnect = () => {
+        if (scheduled) return;
+        scheduled = true;
         socketsRef.current.delete(ws);
         updateConnectedFlag();
         if (closed) return;
+        const prev = relayAttempts.get(url) ?? 0;
+        const next = prev + 1;
+        relayAttempts.set(url, next);
+        // Exponential backoff with jitter (caps at 60s; slower backoff if socket never opened)
+        const baseMs = opened ? 3000 : 5000;
+        const delayMs = Math.min(60_000, baseMs * Math.pow(2, Math.min(prev, 4))) + Math.floor(Math.random() * 1500);
         const t = window.setTimeout(() => {
           reconnectTimers.delete(t);
           connectRelay(url);
-        }, 3000);
+        }, delayMs);
         reconnectTimers.add(t);
       };
 
@@ -1303,7 +1348,7 @@ export function useP2PRoom(
                 timerAct,
                 peersRef.current.size + 1
               );
-              facSeqOutRef.current += 1;
+              facSeqOutRef.current = Math.max(facSeqOutRef.current + 1, Date.now());
               renderCrdtBoard();
               if (facId) {
                 const sig = signFacilitatorCommand(facId.secretKeyB64, {
@@ -1482,22 +1527,41 @@ export function useP2PRoom(
               preparedAction,
               peersRef.current.size + 1
             );
-            facSeqOutRef.current += 1;
+            facSeqOutRef.current = Math.max(facSeqOutRef.current + 1, Date.now());
             renderCrdtBoard();
             if (facId) {
+              const seq = facSeqOutRef.current;
               const sig = signFacilitatorCommand(facId.secretKeyB64, {
                 roomId,
-                seq: facSeqOutRef.current,
+                seq,
                 action: preparedAction,
               });
               void publishEnvelope({
                 dir: 'fac_control',
                 from: clientId,
-                seq: facSeqOutRef.current,
+                seq,
                 action: preparedAction,
                 publicKeyB64: facId.publicKeyB64,
                 signatureB64: sig,
               });
+              if (signedFacSnapshotRef.current) {
+                const snap = signedFacSnapshotRef.current;
+                void publishEnvelope({
+                  dir: 'fac_state_sync',
+                  from: clientId,
+                  signedFacSnapshot: snap,
+                });
+                // Redundant re-broadcast on Close so no peer is left on Actions if a relay drops a frame
+                if (preparedAction.type === 'set_phase' && preparedAction.phase === 'close') {
+                  window.setTimeout(() => {
+                    void publishEnvelope({
+                      dir: 'fac_state_sync',
+                      from: clientId,
+                      signedFacSnapshot: snap,
+                    });
+                  }, 1500);
+                }
+              }
             }
           } else {
             const updateB64 = store.applyAction(

@@ -1590,24 +1590,27 @@ export function RetroBoard({
                         {it.columnName} · {it.votes} votes
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActionTitle(it.title);
-                        setActionSourceCardId(
-                          it.type === 'card' ? it.id : it.cards[0]?.id || null
-                        );
-                      }}
-                      className="rounded-lg border border-blue-300 dark:border-blue-800 text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 px-2.5 py-1.5 text-xs font-medium shrink-0 cursor-pointer"
-                    >
-                      Make action →
-                    </button>
+                    {!isClosed && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActionTitle(it.title);
+                          setActionSourceCardId(
+                            it.type === 'card' ? it.id : it.cards[0]?.id || null
+                          );
+                        }}
+                        className="rounded-lg border border-blue-300 dark:border-blue-800 text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 px-2.5 py-1.5 text-xs font-medium shrink-0 cursor-pointer"
+                      >
+                        Make action →
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
             </div>
 
             <div className="lg:col-span-6 space-y-4">
+              {!isClosed && (
               <form
                 onSubmit={handleCreateAction}
                 className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3"
@@ -1645,6 +1648,7 @@ export function RetroBoard({
                   Add action item
                 </button>
               </form>
+              )}
 
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3">
                 <h3 className="text-sm font-semibold">
