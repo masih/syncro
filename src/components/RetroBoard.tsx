@@ -27,6 +27,7 @@ import { getClientId, loadFacilitatorIdentity, saveRetroOutcome } from '../stora
 import { useP2PRoom } from '../p2p';
 import { SharedTimer } from './SharedTimer';
 import { CloseSummaryView } from './CloseSummaryView';
+import { ThemeToggle } from './ThemeToggle';
 import {
   RETRO_PHASES,
   type Card,
@@ -42,6 +43,8 @@ interface RetroBoardProps {
   crdtEnabled?: boolean;
   displayName: string;
   onChangeName: (name: string) => void;
+  dark: boolean;
+  onToggleDark: () => void;
   onBack: () => void;
   onSavedOutcome: (outcome: SavedRetroOutcome) => void;
 }
@@ -105,6 +108,8 @@ export function RetroBoard({
   crdtEnabled: crdtEnabledProp,
   displayName,
   onChangeName,
+  dark,
+  onToggleDark,
   onBack,
   onSavedOutcome,
 }: RetroBoardProps) {
@@ -130,11 +135,19 @@ export function RetroBoard({
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const writingTimeoutRef = useRef<number | undefined>(undefined);
 
-  // Card editing & group renaming
+  // Inline editing: room title, columns, cards, groups, actions
+  const [editingRoomTitle, setEditingRoomTitle] = useState(false);
+  const [roomTitleDraft, setRoomTitleDraft] = useState('');
+  const [editingColId, setEditingColId] = useState<string | null>(null);
+  const [colNameDraft, setColNameDraft] = useState('');
+  const [colPromptDraft, setColPromptDraft] = useState('');
   const [editingCardId, setEditingCardId] = useState<string | null>(null);
   const [editingCardText, setEditingCardText] = useState('');
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [editingGroupTitle, setEditingGroupTitle] = useState('');
+  const [editingActionId, setEditingActionId] = useState<string | null>(null);
+  const [editingActionTitle, setEditingActionTitle] = useState('');
+  const [editingActionOwner, setEditingActionOwner] = useState('');
 
   // Drag & drop
   const [dragCardId, setDragCardId] = useState<string | null>(null);
@@ -222,23 +235,28 @@ export function RetroBoard({
 
   if (error) {
     return (
-      <div className="max-w-lg mx-auto px-4 py-16 text-center space-y-4">
-        <p className="text-rose-600 dark:text-rose-400 font-medium">{error}</p>
-        <div className="flex items-center justify-center gap-2">
-          <button
-            type="button"
-            onClick={retry}
-            className="rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 text-sm font-medium cursor-pointer"
-          >
-            Retry connection
-          </button>
-          <button
-            type="button"
-            onClick={onBack}
-            className="rounded-lg border border-[var(--border)] px-4 py-2 text-sm font-medium cursor-pointer"
-          >
-            Back to Syncro
-          </button>
+      <div className="min-h-screen bg-[var(--bg)] relative flex items-center justify-center px-4">
+        <div className="absolute top-4 right-4">
+          <ThemeToggle dark={dark} onToggle={onToggleDark} />
+        </div>
+        <div className="max-w-lg text-center space-y-4">
+          <p className="text-rose-600 dark:text-rose-400 font-medium">{error}</p>
+          <div className="flex items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={retry}
+              className="rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 text-sm font-medium cursor-pointer"
+            >
+              Retry connection
+            </button>
+            <button
+              type="button"
+              onClick={onBack}
+              className="rounded-lg border border-[var(--border)] px-4 py-2 text-sm font-medium cursor-pointer"
+            >
+              Back to Syncro
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -246,8 +264,11 @@ export function RetroBoard({
 
   if (!board) {
     return (
-      <div className="max-w-7xl mx-auto px-4 py-16 text-center text-sm text-[var(--text-muted)]">
-        {statusText}
+      <div className="min-h-screen bg-[var(--bg)] relative flex items-center justify-center px-4">
+        <div className="absolute top-4 right-4">
+          <ThemeToggle dark={dark} onToggle={onToggleDark} />
+        </div>
+        <div className="text-center text-sm text-[var(--text-muted)]">{statusText}</div>
       </div>
     );
   }
@@ -311,6 +332,40 @@ export function RetroBoard({
     setDrafts((prev) => ({ ...prev, [columnId]: '' }));
     sendWriting(false);
     dispatch({ type: 'add_card', columnId, text });
+  };
+
+  const handleSaveRoomTitle = () => {
+    const clean = roomTitleDraft.trim();
+    if (clean && clean !== board.title) {
+      dispatch({ type: 'rename_room', title: clean });
+    }
+    setEditingRoomTitle(false);
+  };
+
+  const handleSaveColumnEdit = (columnId: string) => {
+    const cleanName = colNameDraft.trim();
+    if (cleanName) {
+      dispatch({
+        type: 'rename_column',
+        columnId,
+        name: cleanName,
+        prompt: colPromptDraft.trim(),
+      });
+    }
+    setEditingColId(null);
+  };
+
+  const handleSaveActionEdit = (actionId: string) => {
+    const cleanTitle = editingActionTitle.trim();
+    if (cleanTitle) {
+      dispatch({
+        type: 'update_action',
+        actionId,
+        title: cleanTitle,
+        ownerName: editingActionOwner.trim() || null,
+      });
+    }
+    setEditingActionId(null);
   };
 
   const handleSaveCardEdit = (cardId: string) => {
@@ -529,7 +584,7 @@ export function RetroBoard({
           setDropTargetId(null);
           if (sourceId) handleDropOnCard(sourceId, card);
         }}
-        className={`rounded-xl border border-[var(--border)] border-l-4 ${colStyle.cardBorder} bg-[var(--surface)] p-3.5 shadow-xs transition-all ${
+        className={`group rounded-xl border border-[var(--border)] border-l-4 ${colStyle.cardBorder} bg-[var(--surface)] p-3.5 shadow-xs transition-all ${
           isDraggable ? 'cursor-grab active:cursor-grabbing' : ''
         } ${isDropTarget ? 'ring-2 ring-blue-500 scale-[1.01]' : ''}`}
       >
@@ -568,7 +623,19 @@ export function RetroBoard({
             </div>
           </div>
         ) : (
-          <p className="text-sm whitespace-pre-wrap leading-relaxed break-words">{card.text}</p>
+          <p
+            onDoubleClick={() => {
+              if (!canEdit) return;
+              setEditingCardId(card.id);
+              setEditingCardText(card.text);
+            }}
+            title={canEdit ? 'Double-click to edit' : undefined}
+            className={`text-sm whitespace-pre-wrap leading-relaxed break-words ${
+              canEdit ? 'cursor-text' : ''
+            }`}
+          >
+            {card.text}
+          </p>
         )}
 
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -623,14 +690,14 @@ export function RetroBoard({
             )}
 
             {canEdit && !isEditing && (
-              <>
+              <div className="flex items-center gap-0.5 opacity-60 sm:opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                 <button
                   type="button"
                   onClick={() => {
                     setEditingCardId(card.id);
                     setEditingCardText(card.text);
                   }}
-                  title="Edit card"
+                  title="Edit card (or double-click)"
                   className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] cursor-pointer"
                 >
                   <Edit3 className="w-3.5 h-3.5" />
@@ -643,7 +710,7 @@ export function RetroBoard({
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
-              </>
+              </div>
             )}
           </div>
         </div>
@@ -692,7 +759,35 @@ export function RetroBoard({
 
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h1 className="font-semibold text-sm sm:text-base truncate">{board.title}</h1>
+                {editingRoomTitle && isFacilitator && !isClosed ? (
+                  <input
+                    type="text"
+                    autoFocus
+                    value={roomTitleDraft}
+                    onChange={(e) => setRoomTitleDraft(e.target.value)}
+                    onBlur={handleSaveRoomTitle}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleSaveRoomTitle();
+                      if (e.key === 'Escape') setEditingRoomTitle(false);
+                    }}
+                    className="rounded-md border border-blue-500 bg-[var(--bg)] px-2 py-0.5 text-sm sm:text-base font-semibold focus:outline-none w-56 sm:w-72"
+                  />
+                ) : isFacilitator && !isClosed ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRoomTitleDraft(board.title);
+                      setEditingRoomTitle(true);
+                    }}
+                    title="Click to rename retrospective"
+                    className="group/title inline-flex items-center gap-1.5 font-semibold text-sm sm:text-base truncate hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer text-left"
+                  >
+                    <span className="truncate">{board.title}</span>
+                    <Edit3 className="w-3 h-3 text-[var(--text-muted)] opacity-0 group-hover/title:opacity-100 transition-opacity shrink-0" />
+                  </button>
+                ) : (
+                  <h1 className="font-semibold text-sm sm:text-base truncate">{board.title}</h1>
+                )}
                 <span
                   className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium shrink-0 ${
                     isFacilitator
@@ -810,6 +905,8 @@ export function RetroBoard({
                 )}
               </button>
             )}
+
+            <ThemeToggle dark={dark} onToggle={onToggleDark} />
           </div>
         </div>
 
@@ -1002,10 +1099,13 @@ export function RetroBoard({
         {(phase === 'write' || phase === 'group' || phase === 'vote') && (
           <div className="max-w-[1600px] mx-auto px-4 py-5">
             <div
-              className="grid gap-4 items-start"
-              style={{
-                gridTemplateColumns: `repeat(${Math.min(board.columns.length, 4)}, minmax(270px, 1fr))`,
-              }}
+              className={`grid gap-4 items-start grid-cols-1 md:grid-cols-2 ${
+                board.columns.length <= 2
+                  ? 'lg:grid-cols-2'
+                  : board.columns.length === 3
+                    ? 'lg:grid-cols-3'
+                    : 'lg:grid-cols-4'
+              }`}
             >
               {board.columns.map((col) => {
                 const style = COL_STYLES[col.color];
@@ -1041,17 +1141,84 @@ export function RetroBoard({
                     }`}
                   >
                     <div className={`rounded-t-2xl border-b px-4 py-3 ${style.header}`}>
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className={`w-2.5 h-2.5 rounded-full ${style.accent}`} />
-                          <h2 className="font-semibold text-sm">{col.name}</h2>
+                      {editingColId === col.id && isFacilitator && !isClosed ? (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center gap-2">
+                            <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${style.accent}`} />
+                            <input
+                              type="text"
+                              autoFocus
+                              value={colNameDraft}
+                              onChange={(e) => setColNameDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') handleSaveColumnEdit(col.id);
+                                if (e.key === 'Escape') setEditingColId(null);
+                              }}
+                              className="flex-1 rounded border border-blue-500 bg-[var(--surface)] px-2 py-0.5 text-sm font-semibold focus:outline-none"
+                            />
+                          </div>
+                          <input
+                            type="text"
+                            value={colPromptDraft}
+                            onChange={(e) => setColPromptDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') handleSaveColumnEdit(col.id);
+                              if (e.key === 'Escape') setEditingColId(null);
+                            }}
+                            placeholder="Optional column prompt..."
+                            className="w-full rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] focus:outline-none focus:ring-1 focus:ring-blue-500"
+                          />
+                          <div className="flex justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setEditingColId(null)}
+                              className="px-2 py-0.5 text-[11px] rounded border border-[var(--border)] bg-[var(--surface)] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSaveColumnEdit(col.id)}
+                              className="px-2 py-0.5 text-[11px] rounded bg-blue-600 text-white font-medium cursor-pointer"
+                            >
+                              Save
+                            </button>
+                          </div>
                         </div>
-                        <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${style.badge}`}>
-                          {totalColCards}
-                        </span>
-                      </div>
-                      {col.prompt && (
-                        <p className="text-[11px] text-[var(--text-muted)] mt-1">{col.prompt}</p>
+                      ) : (
+                        <>
+                          <div className="flex items-center justify-between gap-2">
+                            {isFacilitator && !isClosed ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingColId(col.id);
+                                  setColNameDraft(col.name);
+                                  setColPromptDraft(col.prompt || '');
+                                }}
+                                title="Click to edit column name & prompt"
+                                className="group/col flex items-center gap-2 text-left cursor-pointer min-w-0"
+                              >
+                                <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${style.accent}`} />
+                                <h2 className="font-semibold text-sm truncate group-hover/col:text-blue-600 dark:group-hover/col:text-blue-400">
+                                  {col.name}
+                                </h2>
+                                <Edit3 className="w-3 h-3 text-[var(--text-muted)] opacity-0 group-hover/col:opacity-100 transition-opacity shrink-0" />
+                              </button>
+                            ) : (
+                              <div className="flex items-center gap-2">
+                                <span className={`w-2.5 h-2.5 rounded-full ${style.accent}`} />
+                                <h2 className="font-semibold text-sm">{col.name}</h2>
+                              </div>
+                            )}
+                            <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${style.badge}`}>
+                              {totalColCards}
+                            </span>
+                          </div>
+                          {col.prompt && (
+                            <p className="text-[11px] text-[var(--text-muted)] mt-1">{col.prompt}</p>
+                          )}
+                        </>
                       )}
                     </div>
 
@@ -1306,12 +1473,24 @@ export function RetroBoard({
                         .map((c) => (
                           <div
                             key={c.id}
-                            className="rounded-lg bg-[var(--bg)] border border-[var(--border)] px-3 py-2 text-sm"
+                            className="group/note rounded-lg bg-[var(--bg)] border border-[var(--border)] px-3 py-2 text-sm flex items-start justify-between gap-2"
                           >
-                            <span className="font-semibold text-xs text-blue-600 dark:text-blue-400">
-                              {c.authorName}
-                            </span>
-                            <p className="mt-0.5">{c.text}</p>
+                            <div className="min-w-0">
+                              <span className="font-semibold text-xs text-blue-600 dark:text-blue-400">
+                                {c.authorName}
+                              </span>
+                              <p className="mt-0.5 break-words">{c.text}</p>
+                            </div>
+                            {!isClosed && (
+                              <button
+                                type="button"
+                                onClick={() => dispatch({ type: 'delete_comment', commentId: c.id })}
+                                title="Delete note"
+                                className="p-1 text-[var(--text-muted)] hover:text-rose-500 opacity-0 group-hover/note:opacity-100 focus:opacity-100 transition-opacity cursor-pointer shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
                         ))}
                     </div>
@@ -1475,23 +1654,102 @@ export function RetroBoard({
                   <p className="text-xs text-[var(--text-muted)]">No actions added yet.</p>
                 ) : (
                   <div className="divide-y divide-[var(--border)]">
-                    {board.actionItems.map((a) => (
-                      <div key={a.id} className="py-2.5 flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="text-sm font-medium">{a.title}</div>
-                          <div className="text-xs text-[var(--text-muted)]">
-                            {a.ownerName || 'Unassigned'}
+                    {board.actionItems.map((a) => {
+                      const isEditingAct = editingActionId === a.id;
+                      if (isEditingAct) {
+                        return (
+                          <div key={a.id} className="py-2.5 space-y-2">
+                            <input
+                              type="text"
+                              autoFocus
+                              value={editingActionTitle}
+                              onChange={(e) => setEditingActionTitle(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') handleSaveActionEdit(a.id);
+                                if (e.key === 'Escape') setEditingActionId(null);
+                              }}
+                              className="w-full rounded-lg border border-blue-500 bg-[var(--bg)] px-2.5 py-1.5 text-sm focus:outline-none"
+                            />
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="text"
+                                value={editingActionOwner}
+                                onChange={(e) => setEditingActionOwner(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') handleSaveActionEdit(a.id);
+                                  if (e.key === 'Escape') setEditingActionId(null);
+                                }}
+                                placeholder="Owner (optional)"
+                                className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setEditingActionId(null)}
+                                className="px-2 py-1 text-xs rounded border border-[var(--border)] cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleSaveActionEdit(a.id)}
+                                className="px-2.5 py-1 text-xs rounded bg-blue-600 text-white font-medium cursor-pointer"
+                              >
+                                Save
+                              </button>
+                            </div>
                           </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => dispatch({ type: 'delete_action', actionId: a.id })}
-                          className="p-1 text-[var(--text-muted)] hover:text-rose-500 cursor-pointer"
+                        );
+                      }
+                      return (
+                        <div
+                          key={a.id}
+                          className="group/act py-2.5 flex items-center justify-between gap-3"
                         >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    ))}
+                          <button
+                            type="button"
+                            disabled={isClosed}
+                            onClick={() => {
+                              setEditingActionId(a.id);
+                              setEditingActionTitle(a.title);
+                              setEditingActionOwner(a.ownerName || '');
+                            }}
+                            title="Click to edit action"
+                            className="min-w-0 text-left flex-1 cursor-pointer"
+                          >
+                            <div className="text-sm font-medium group-hover/act:text-blue-600 dark:group-hover/act:text-blue-400">
+                              {a.title}
+                            </div>
+                            <div className="text-xs text-[var(--text-muted)]">
+                              {a.ownerName || 'Unassigned'}
+                            </div>
+                          </button>
+                          {!isClosed && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingActionId(a.id);
+                                  setEditingActionTitle(a.title);
+                                  setEditingActionOwner(a.ownerName || '');
+                                }}
+                                title="Edit action"
+                                className="p-1 text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => dispatch({ type: 'delete_action', actionId: a.id })}
+                                title="Delete action"
+                                className="p-1 text-[var(--text-muted)] hover:text-rose-500 cursor-pointer"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>

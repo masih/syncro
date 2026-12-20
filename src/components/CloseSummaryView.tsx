@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   Check,
   CheckSquare,
+  Code,
   Download,
   FileText,
   MessageSquare,
@@ -18,6 +19,7 @@ interface CloseSummaryViewProps {
 
 export function CloseSummaryView({ summary }: CloseSummaryViewProps) {
   const [copiedMd, setCopiedMd] = useState(false);
+  const [showRawMd, setShowRawMd] = useState(false);
   const markdown = formatSummaryMarkdown(summary);
 
   const handleCopyMarkdown = async () => {
@@ -43,6 +45,18 @@ export function CloseSummaryView({ summary }: CloseSummaryViewProps) {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            onClick={() => setShowRawMd((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium cursor-pointer transition-colors ${
+              showRawMd
+                ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400'
+                : 'border-[var(--border)] bg-[var(--bg)] hover:bg-[var(--surface-2)]'
+            }`}
+          >
+            <Code className="w-3.5 h-3.5" />
+            {showRawMd ? 'Formatted view' : 'Raw Markdown'}
+          </button>
+          <button
+            type="button"
             onClick={handleCopyMarkdown}
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-3.5 py-2 text-xs font-medium cursor-pointer"
           >
@@ -60,7 +74,12 @@ export function CloseSummaryView({ summary }: CloseSummaryViewProps) {
         </div>
       </div>
 
-      {/* Summary Body */}
+      {showRawMd ? (
+        <pre className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 text-xs font-mono whitespace-pre-wrap overflow-x-auto leading-relaxed">
+          {markdown}
+        </pre>
+      ) : (
+      /* Summary Body */
       <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 space-y-6">
         <div className="border-b border-[var(--border)] pb-4">
           <div className="text-xs font-medium text-blue-600 dark:text-blue-400">
@@ -167,6 +186,7 @@ export function CloseSummaryView({ summary }: CloseSummaryViewProps) {
           )}
         </div>
       </div>
+      )}
     </div>
   );
 }

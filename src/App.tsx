@@ -10,6 +10,7 @@ import {
 import { HomeScreen } from './components/HomeScreen';
 import { RetroBoard } from './components/RetroBoard';
 import { CloseSummaryView } from './components/CloseSummaryView';
+import { ThemeToggle } from './components/ThemeToggle';
 import type { SavedRetroOutcome } from '../shared/types';
 
 type Route =
@@ -100,11 +101,16 @@ export function App() {
     setSavedOutcomes(deleteSavedOutcome(id));
   }, []);
 
+  const toggleDark = useCallback(() => setDark((d) => !d), []);
+
   if (route.view === 'saved') {
     const found = savedOutcomes.find((o) => o.id === route.outcomeId);
     if (!found) {
       return (
-        <div className="min-h-screen flex items-center justify-center p-4">
+        <div className="min-h-screen flex items-center justify-center p-4 bg-[var(--bg)] relative">
+          <div className="absolute top-4 right-4">
+            <ThemeToggle dark={dark} onToggle={toggleDark} />
+          </div>
           <div className="text-center space-y-3">
             <p className="text-sm text-[var(--text-muted)]">
               Saved outcome not found in this browser.
@@ -124,16 +130,19 @@ export function App() {
     return (
       <div className="min-h-screen bg-[var(--bg)]">
         <div className="border-b border-[var(--border)] bg-[var(--surface)]">
-          <div className="max-w-5xl mx-auto px-4 sm:px-6 h-14 flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => navigate('/')}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-xs font-medium hover:bg-[var(--surface-2)] cursor-pointer"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              Home
-            </button>
-            <span className="text-sm font-semibold truncate">{found.title}</span>
+          <div className="max-w-5xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => navigate('/')}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-xs font-medium hover:bg-[var(--surface-2)] cursor-pointer shrink-0"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Home
+              </button>
+              <span className="text-sm font-semibold truncate">{found.title}</span>
+            </div>
+            <ThemeToggle dark={dark} onToggle={toggleDark} />
           </div>
         </div>
         <CloseSummaryView summary={found.summary} />
@@ -147,7 +156,10 @@ export function App() {
 
     if (needsJoinPrompt) {
       return (
-        <div className="min-h-screen flex items-center justify-center p-4 bg-[var(--bg)]">
+        <div className="min-h-screen flex items-center justify-center p-4 bg-[var(--bg)] relative">
+          <div className="absolute top-4 right-4">
+            <ThemeToggle dark={dark} onToggle={toggleDark} />
+          </div>
           <div className="max-w-md w-full rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-6 shadow-sm space-y-5">
             <div className="space-y-1.5">
               <div className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400">
@@ -156,7 +168,7 @@ export function App() {
               </div>
               <h1 className="text-xl font-semibold">Join retrospective</h1>
               <p className="text-xs text-[var(--text-muted)]">
-                Syncs over post-quantum E2E-encrypted WebSockets (port 443) with commit-reveal blind cards &amp; votes.
+                End-to-end encrypted live board. No account required.
               </p>
             </div>
 
@@ -202,6 +214,8 @@ export function App() {
         crdtEnabled={route.crdtEnabled}
         displayName={displayName}
         onChangeName={handleChangeName}
+        dark={dark}
+        onToggleDark={toggleDark}
         onBack={() => navigate('/')}
         onSavedOutcome={handleSavedOutcome}
       />
@@ -213,7 +227,7 @@ export function App() {
       displayName={displayName}
       onChangeName={handleChangeName}
       dark={dark}
-      onToggleDark={() => setDark((d) => !d)}
+      onToggleDark={toggleDark}
       savedOutcomes={savedOutcomes}
       onOpenRoom={(roomId, roomKey, fp, crdt) =>
         navigate(`/r/${roomId}/${roomKey}?fp=${encodeURIComponent(fp)}&crdt=${crdt ? '1' : '0'}`)

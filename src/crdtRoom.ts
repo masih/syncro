@@ -205,6 +205,9 @@ export class CrdtRoomStore {
     if (actor.role === 'facilitator') {
       this.facState = {
         ...this.facState,
+        title: next.title,
+        templateName: next.templateName,
+        columns: structuredClone(next.columns),
         phase: next.phase,
         status: next.status,
         settings: structuredClone(next.settings),

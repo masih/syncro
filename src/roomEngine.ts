@@ -11,6 +11,7 @@ import {
   type RetroPhase,
   type RetroSettings,
   type RetroSummary,
+  type TemplateColumn,
   type TimerState,
 } from '../shared/types';
 
@@ -75,6 +76,8 @@ export interface RetroRoom {
 
 export type RoomAction =
   | { type: 'set_phase'; phase: RetroPhase }
+  | { type: 'rename_room'; title: string }
+  | { type: 'rename_column'; columnId: string; name: string; prompt?: string }
   | { type: 'update_settings'; patch: Partial<RetroSettings> }
   | { type: 'set_focus'; itemId: string | null; itemType: 'card' | 'group' | null }
   | { type: 'timer'; action: 'start' | 'pause' | 'reset'; durationSec?: number }
@@ -99,12 +102,16 @@ export type RoomAction =
   | { type: 'commit_votes'; commitment: string; count: number }
   | { type: 'reveal_votes'; votes: { targetType: 'card' | 'group'; targetId: string }[] }
   | { type: 'add_comment'; commentId?: string; targetType: 'card' | 'group'; targetId: string; text: string }
+  | { type: 'delete_comment'; commentId: string }
   | { type: 'add_action'; actionId?: string; title: string; ownerName?: string | null; sourceCardId?: string | null }
+  | { type: 'update_action'; actionId: string; title: string; ownerName?: string | null }
   | { type: 'delete_action'; actionId: string };
 
 export function isFacilitatorOnlyAction(action: RoomAction): boolean {
   return (
     action.type === 'set_phase' ||
+    action.type === 'rename_room' ||
+    action.type === 'rename_column' ||
     action.type === 'update_settings' ||
     action.type === 'set_focus' ||
     action.type === 'timer' ||
@@ -159,6 +166,7 @@ export function createRoom(params: {
   title: string;
   date?: string;
   templateId?: string;
+  customColumns?: TemplateColumn[];
   anonymous?: boolean;
   votesPerUser?: number;
   includeCheckin?: boolean;
@@ -168,12 +176,18 @@ export function createRoom(params: {
     BUILTIN_TEMPLATES.find((t) => t.id === params.templateId) ?? BUILTIN_TEMPLATES[0];
   const includeCheckin = params.includeCheckin !== false;
   const id = `syncro-${randomSlug(10)}`;
+  const colsSource =
+    params.customColumns && params.customColumns.length > 0 ? params.customColumns : tpl.columns;
+  const templateName =
+    params.customColumns && params.customColumns.length > 0
+      ? colsSource.map((c) => c.name.trim()).filter(Boolean).join(' / ') || tpl.name
+      : tpl.name;
 
   return {
     id,
     title: params.title.trim(),
     date: params.date || new Date().toISOString().slice(0, 10),
-    templateName: tpl.name,
+    templateName,
     phase: includeCheckin ? 'checkin' : 'write',
     status: 'active',
     settings: {
@@ -193,12 +207,11 @@ export function createRoom(params: {
       endAt: null,
     },
     summary: null,
-    columns: tpl.columns.map((c, idx) => ({
+    columns: colsSource.map((c) => ({
       id: newId('col_'),
-      name: c.name,
+      name: c.name.trim() || 'Column',
       color: c.color,
-      prompt: c.prompt,
-      position: idx,
+      prompt: c.prompt.trim(),
     })),
     groups: [],
     cards: [],
@@ -677,6 +690,26 @@ export function applyRoomAction(
       return true;
     }
 
+    case 'rename_room': {
+      if (actor.role !== 'facilitator' || room.status === 'closed') return false;
+      const nextTitle = action.title.trim();
+      if (!nextTitle || nextTitle === room.title) return false;
+      room.title = nextTitle;
+      return true;
+    }
+
+    case 'rename_column': {
+      if (actor.role !== 'facilitator' || room.status === 'closed') return false;
+      const col = room.columns.find((c) => c.id === action.columnId);
+      if (!col) return false;
+      const nextName = action.name.trim();
+      if (!nextName) return false;
+      col.name = nextName;
+      if (typeof action.prompt === 'string') col.prompt = action.prompt.trim();
+      room.templateName = room.columns.map((c) => c.name).join(' / ');
+      return true;
+    }
+
     case 'add_comment': {
       if (room.status === 'closed' || !action.text.trim()) return false;
       const id = action.commentId || newId('cmt_');
@@ -692,6 +725,13 @@ export function applyRoomAction(
       return true;
     }
 
+    case 'delete_comment': {
+      if (room.status === 'closed') return false;
+      const before = room.comments.length;
+      room.comments = room.comments.filter((c) => c.id !== action.commentId);
+      return room.comments.length !== before;
+    }
+
     case 'add_action': {
       if (room.status === 'closed' || !action.title.trim()) return false;
       const id = action.actionId || newId('act_');
@@ -702,6 +742,17 @@ export function applyRoomAction(
         ownerName: action.ownerName?.trim() || null,
         sourceCardId: action.sourceCardId || null,
       });
+      return true;
+    }
+
+    case 'update_action': {
+      if (room.status === 'closed') return false;
+      const item = room.actionItems.find((a) => a.id === action.actionId);
+      if (!item) return false;
+      const nextTitle = action.title.trim();
+      if (!nextTitle) return false;
+      item.title = nextTitle;
+      item.ownerName = action.ownerName?.trim() || null;
       return true;
     }
 

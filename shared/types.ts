@@ -57,7 +57,10 @@ export const RETRO_PHASES: {
   },
 ];
 
-export type ColumnColor = 'emerald' | 'amber' | 'sky' | 'rose' | 'violet' | 'slate';
+import rawTemplates from '../templates/retro-templates.json';
+
+export const COLUMN_COLORS = ['emerald', 'amber', 'sky', 'rose', 'violet', 'slate'] as const;
+export type ColumnColor = (typeof COLUMN_COLORS)[number];
 
 export interface TemplateColumn {
   name: string;
@@ -72,60 +75,29 @@ export interface RetroTemplate {
   columns: TemplateColumn[];
 }
 
-export const BUILTIN_TEMPLATES: RetroTemplate[] = [
-  {
-    id: 'went_well',
-    name: 'Went Well / To Improve / Ideas',
-    description: 'Classic balanced engineering retrospective',
-    columns: [
-      { name: 'Went Well', color: 'emerald', prompt: 'What shipped smoothly or helped the team?' },
-      { name: 'To Improve', color: 'amber', prompt: 'Where did we hit friction or slow down?' },
-      { name: 'Ideas', color: 'sky', prompt: 'What experiments or improvements should we try?' },
-    ],
-  },
-  {
-    id: 'start_stop_continue',
-    name: 'Start / Stop / Continue',
-    description: 'Action-oriented habit check',
-    columns: [
-      { name: 'Start', color: 'sky', prompt: 'What should we start doing?' },
-      { name: 'Stop', color: 'rose', prompt: 'What should we stop doing?' },
-      { name: 'Continue', color: 'emerald', prompt: 'What is working well and worth keeping?' },
-    ],
-  },
-  {
-    id: 'mad_sad_glad',
-    name: 'Mad / Sad / Glad',
-    description: 'Emotional pulse and morale check',
-    columns: [
-      { name: 'Mad', color: 'rose', prompt: 'What frustrated or blocked you?' },
-      { name: 'Sad', color: 'amber', prompt: 'What disappointed you or felt draining?' },
-      { name: 'Glad', color: 'emerald', prompt: 'What energized you or made you proud?' },
-    ],
-  },
-  {
-    id: '4ls',
-    name: '4Ls (Liked, Learned, Lacked, Longed for)',
-    description: 'Reflective team learning format',
-    columns: [
-      { name: 'Liked', color: 'emerald', prompt: 'What did you really appreciate?' },
-      { name: 'Learned', color: 'sky', prompt: 'What new insight or skill did we pick up?' },
-      { name: 'Lacked', color: 'amber', prompt: 'What was missing that would have helped?' },
-      { name: 'Longed for', color: 'violet', prompt: 'What do you wish we had next period?' },
-    ],
-  },
-  {
-    id: 'sailboat',
-    name: 'Sailboat (Wind, Anchors, Rocks, Island)',
-    description: 'Momentum, drag, risks, and destination',
-    columns: [
-      { name: 'Wind', color: 'emerald', prompt: 'What pushed us forward?' },
-      { name: 'Anchors', color: 'amber', prompt: 'What slowed us down?' },
-      { name: 'Rocks', color: 'rose', prompt: 'What risks lie ahead?' },
-      { name: 'Island', color: 'sky', prompt: 'What goal are we sailing toward?' },
-    ],
-  },
-];
+const VALID_COLORS = new Set<string>(COLUMN_COLORS);
+
+function normalizeColor(c: string): ColumnColor {
+  return VALID_COLORS.has(c) ? (c as ColumnColor) : 'slate';
+}
+
+export const BUILTIN_TEMPLATES: RetroTemplate[] = (
+  rawTemplates as {
+    id: string;
+    name: string;
+    description: string;
+    columns: { name: string; color: string; prompt: string }[];
+  }[]
+).map((tpl) => ({
+  id: tpl.id,
+  name: tpl.name,
+  description: tpl.description,
+  columns: tpl.columns.map((col) => ({
+    name: col.name,
+    color: normalizeColor(col.color),
+    prompt: col.prompt,
+  })),
+}));
 
 export interface RetroSettings {
   anonymous: boolean;
